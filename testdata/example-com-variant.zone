@@ -1,0 +1,31 @@
+; same content as google-example-com.zone, written differently
+$ORIGIN Example.COM.
+$TTL 300
+@       IN SOA ns1.example.net. hostmaster.example.net. 2026010101 7200 3600 1209600 300
+@       IN NS  ns1.example.net.
+WWW     IN CNAME @
+cdn     CNAME Example.Com.
+url9100 300 IN CNAME SENDGRID.NET.
+link    IN CNAME sendgrid.net.
+em7300  CNAME u1000001.wl001.SendGrid.net.
+em2     CNAME em2.domainkey.u1000001.wl001.sendgrid.net.
+default IN 300 CNAME u1000001.wl001.sendgrid.net.
+assets  CNAME example.org.
+selector1._domainkey IN TXT "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEANqd/ZeLqpHUkQyM/vo+JQ7+VbeWVZlw4//8jgn4XwQzcHCegKMqubJgQYmGY/3eHQPiN3PECrrgdruKJwETEpFccS28odAD0uOC4Q/iAwy2B6RveoEzXo4GbMidfwymK9Mfsh+sAmVJ9BBztXOD81M5OPQ494JHyFBW7fNAR+sKIxCAgqHnyjCpDh9+bbPY27YrBurAztk9m/qumX3DmhHMePzkQVgWWjTqWOAEStaEPOhHnCNxUEoM8R6t8Noohue/hkpN5Psh5zmgwGBioblpsaXfdug2sp/ulGQ9nulbM3Bs/MTCJciNsLkd2P9/sE3HO3NuMGQym/4rWA/gX7cDZPCpofHIDAQAB"
+s2._domainkey CNAME s2.domainkey.u1000001.wl001.sendgrid.net.
+s1._domainkey CNAME s1.domainkey.u1000001.wl001.sendgrid.net.
+google._domainkey IN TXT "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQoxwGvUY+OSO8Gq295IsWl2wIBxc3O4GaBo8yt6azi2s4" "cpZHz94Bws4osmxXRyc39cNWGhdhGFvYWJpDzgu6dYkf+exgFI1L1KCe4txckzG0EQupOsVK/BTaO90ZYUd0otVdKV5aNatEs++upRKboiuIuj4pdmFF/eyjsI44r1PXxMYOOtIDAQAB"
+em1._domainkey CNAME em1.domainkey.u1000001.wl001.sendgrid.net.
+NVNQ65QDF1RCAVIQK2919AHEJ8CX9J1I._DOMAINKEY CNAME nvnq65qdf1rcaviqk2919ahej8cx9j1i.dkim.amazonses.com.
+EA3GE8N6QIWEPXSK28T7A9TGIQHG9JRS._DOMAINKEY CNAME ea3ge8n6qiwepxsk28t7a9tgiqhg9jrs.dkim.amazonses.com.
+UDD467KD6FLEEPZHPCF07UQNUPQZIT3U._DOMAINKEY CNAME udd467kd6fleepzhpcf07uqnupqzit3u.dkim.amazonses.com.
+_dmarc  TXT ( "v=DMARC1; p=none; "
+              "rua=mailto:dmarc@example.org" )
+1000001 CNAME sendgrid.net.
+@       TXT "v=spf1 a mx" " include:sendgrid.net include:_spf.google.com ~all"
+@       MX 1 ASPMX.L.GOOGLE.COM.
+@       MX 20 alt4.aspmx.l.google.com.
+@       MX 10 alt2.aspmx.l.google.com.
+@       MX 20 alt3.aspmx.l.google.com.
+@       MX 10 alt1.aspmx.l.google.com.
+@       A  192.0.2.10

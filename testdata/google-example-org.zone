@@ -1,0 +1,10 @@
+example.org. 300 IN A 203.0.113.20
+example.org. 300 IN MX 0 .
+example.org. 21600 IN NS ns-cloud-c1.googledomains.com.
+example.org. 21600 IN NS ns-cloud-c2.googledomains.com.
+example.org. 21600 IN NS ns-cloud-c3.googledomains.com.
+example.org. 21600 IN NS ns-cloud-c4.googledomains.com.
+example.org. 21600 IN SOA ns-cloud-c1.googledomains.com. cloud-dns-hostmaster.google.com. 1 21600 3600 259200 300
+example.org. 300 IN TXT "v=spf1 -all"
+_dmarc.example.org. 300 IN TXT "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s; rua=mailto:dmarc@example.net"
+www.example.org. 300 IN CNAME example.org.

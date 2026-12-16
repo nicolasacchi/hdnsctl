@@ -1,0 +1,58 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+    - sh -c 'mkdir -p completions && go run . completion bash > completions/hdnsctl.bash && go run . completion zsh > completions/_hdnsctl && go run . completion fish > completions/hdnsctl.fish'
+
+builds:
+  - main: .
+    binary: hdnsctl
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+      - -X main.commit={{.Commit}}
+      - -X main.date={{.Date}}
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - completions/*
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+brews:
+  - repository:
+      owner: nicolasacchi
+      name: homebrew-tap
+    homepage: "https://github.com/nicolasacchi/hdnsctl"
+    description: "CLI for Hetzner DNS (Hetzner Cloud API zones and RRSets)"
+    license: "MIT"
+    install: |
+      bin.install "hdnsctl"
+    test: |
+      system "#{bin}/hdnsctl", "version"

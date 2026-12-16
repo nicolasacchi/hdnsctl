@@ -1,0 +1,66 @@
+# hdnsctl
+
+> CLI for Hetzner DNS through the Hetzner Cloud API (zones and RRSets), with declarative plan/apply from BIND zone files, direct DNS verification, delegation checks and best-effort zone capture. Designed for humans and AI agents.
+
+Go, cobra, miekg/dns. API base https://api.hetzner.cloud/v1 (Bearer token).
+
+## Installation
+
+go install github.com/nicolasacchi/hdnsctl@latest
+
+## Authentication
+
+Token sources, highest first:
+  HCLOUD_TOKEN (env, same as the hcloud CLI)
+  HDNSCTL_TOKEN_FILE (env, path to a 0600 file)
+  ~/.config/hdnsctl/config.yaml with exactly one of:
+    token_file: <path>       (recommended; refused if group/world accessible)
+    token_command: <cmd>     (sh -c; stdout is the token; e.g. pass show, op read, secret-tool lookup)
+    token: <token>           (config written 0600)
+No --token flag. The token is never printed (auth status shows only the source).
+
+  hdnsctl auth login [--token-file <path> | --token-command <cmd>]
+  hdnsctl auth status | test | logout
+
+## Agent mode
+
+Auto-enabled by CLAUDECODE, CLAUDE_CODE, CURSOR_AGENT, CURSOR, CODEX, OPENAI_CODEX, AIDER, GITHUB_COPILOT, COPILOT_AGENT, CONTINUE_AGENT, AMAZON_Q, FORCE_AGENT_MODE, HDNSCTL_AGENT_MODE (=1/true) or --agent.
+Output: one JSON envelope {"success", "data", "error", "hint", "command"}.
+Agent mode does NOT imply --yes: destructive operations are refused without it.
+
+## Output
+
+-o table|json|yaml on every command.
+
+## Commands
+
+hdnsctl zones list [--name Z] | get Z | nameservers Z
+hdnsctl zones create D [--ttl N] [--from-file f.zone] [--keep-soa] [--keep-apex-ns]
+hdnsctl zones delete Z --yes | export Z [-f out] | import Z file --yes | protect Z | unprotect Z
+hdnsctl records list Z [--type T] [--name N] | get Z N T
+hdnsctl records set Z N T --value V... [--ttl N]     (create, or set_records + change_ttl)
+hdnsctl records add Z N T --value V... [--ttl N]
+hdnsctl records remove Z N T --value V... --yes | delete Z N T --yes
+hdnsctl plan Z -f desired.zone [--prune] [--manage-apex-ns] [--empty] [--detailed-exitcode]
+hdnsctl apply Z -f desired.zone [--prune] [--dry-run] [--yes]
+hdnsctl verify Z -f desired.zone [--server host[:port]...] [--hetzner] [--authoritative] [--ignore-ttl]
+hdnsctl delegation D [--expect-hetzner]
+hdnsctl capture D --server NS [--names a,b] [--names-file f] [--only-names] [--types A,MX] [-f out]
+hdnsctl version | completion bash|zsh|fish|powershell
+
+Names: relative, "@" = apex; FQDNs accepted.
+
+## Semantics
+
+- plan and --dry-run send no mutating request.
+- SOA always ignored; apex NS ignored unless --manage-apex-ns.
+- Deletes only with --prune; otherwise reported as skip-delete.
+- Semantic comparison: case-insensitive names, order-insensitive sets, TXT by concatenated strings, targets as FQDN, MX by (pref,target); live ttl null = zone default.
+- TTL default: $TTL, else previous record TTL, else --default-ttl (3600).
+- zones create --from-file / import drop the file's SOA and apex NS (printed); import injects Hetzner SOA + assigned NS.
+- capture cannot enumerate zones: check its output against the provider panel.
+- Hetzner deletes zones not delegated to Hetzner for more than 28 days.
+
+## Exit codes
+
+0 ok, 1 error/mismatch/refused, 2 plan --detailed-exitcode with changes, 3 internal error.

@@ -1,0 +1,30 @@
+example.com. 300 IN A 192.0.2.10
+example.com. 300 IN MX 10 alt1.aspmx.l.google.com.
+example.com. 300 IN MX 10 alt2.aspmx.l.google.com.
+example.com. 300 IN MX 20 alt3.aspmx.l.google.com.
+example.com. 300 IN MX 20 alt4.aspmx.l.google.com.
+example.com. 300 IN MX 1 aspmx.l.google.com.
+example.com. 21600 IN NS ns-cloud-b1.googledomains.com.
+example.com. 21600 IN NS ns-cloud-b2.googledomains.com.
+example.com. 21600 IN NS ns-cloud-b3.googledomains.com.
+example.com. 21600 IN NS ns-cloud-b4.googledomains.com.
+example.com. 21600 IN SOA ns-cloud-b1.googledomains.com. cloud-dns-hostmaster.google.com. 1 21600 3600 259200 300
+example.com. 300 IN TXT "v=spf1 a mx include:sendgrid.net include:_spf.google.com ~all"
+1000001.example.com. 300 IN CNAME sendgrid.net.
+_dmarc.example.com. 300 IN TXT "v=DMARC1; p=none; rua=mailto:dmarc@example.org"
+udd467kd6fleepzhpcf07uqnupqzit3u._domainkey.example.com. 300 IN CNAME udd467kd6fleepzhpcf07uqnupqzit3u.dkim.amazonses.com.
+ea3ge8n6qiwepxsk28t7a9tgiqhg9jrs._domainkey.example.com. 300 IN CNAME ea3ge8n6qiwepxsk28t7a9tgiqhg9jrs.dkim.amazonses.com.
+nvnq65qdf1rcaviqk2919ahej8cx9j1i._domainkey.example.com. 300 IN CNAME nvnq65qdf1rcaviqk2919ahej8cx9j1i.dkim.amazonses.com.
+em1._domainkey.example.com. 300 IN CNAME em1.domainkey.u1000001.wl001.sendgrid.net.
+google._domainkey.example.com. 300 IN TXT "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQoxwGvUY+OSO8Gq295IsWl2wIBxc3O4GaBo8yt6azi2s4cpZHz94Bws4osmxXRyc39cNWGhdhGFvYWJpDzgu6dYkf+exgFI1L1KCe4txckzG0EQupOsVK/BTaO90ZYUd0otVdKV5aNatEs++upRKboiuIuj4pdmFF/eyjsI44r1PXxMYOOtIDAQAB"
+s1._domainkey.example.com. 300 IN CNAME s1.domainkey.u1000001.wl001.sendgrid.net.
+s2._domainkey.example.com. 300 IN CNAME s2.domainkey.u1000001.wl001.sendgrid.net.
+selector1._domainkey.example.com. 300 IN TXT "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEANqd/ZeLqpHUkQyM/vo+JQ7+VbeWVZlw4//8jgn4XwQzcHCegKMqubJgQYmGY/3eHQPiN3PECrrgdruKJwETEpFccS28odAD0uOC4Q/iAwy2B6RveoEzXo4GbMidfwymK9Mfsh+sAmVJ9BBztXOD81M5OPQ494JHyFBW7fNAR+sKIxCAgqHnyjCpDh9+bbPY27" "YrBurAztk9m/qumX3DmhHMePzkQVgWWjTqWOAEStaEPOhHnCNxUEoM8R6t8Noohue/hkpN5Psh5zmgwGBioblpsaXfdug2sp/ulGQ9nulbM3Bs/MTCJciNsLkd2P9/sE3HO3NuMGQym/4rWA/gX7cDZPCpofHIDAQAB"
+assets.example.com. 300 IN CNAME example.org.
+cdn.example.com. 300 IN CNAME example.com.
+default.example.com. 300 IN CNAME u1000001.wl001.sendgrid.net.
+em2.example.com. 300 IN CNAME em2.domainkey.u1000001.wl001.sendgrid.net.
+em7300.example.com. 300 IN CNAME u1000001.wl001.sendgrid.net.
+link.example.com. 300 IN CNAME sendgrid.net.
+url9100.example.com. 300 IN CNAME sendgrid.net.
+www.example.com. 300 IN CNAME example.com.
