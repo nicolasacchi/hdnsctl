@@ -8,6 +8,9 @@ before:
 builds:
   - main: .
     binary: hdnsctl
+    # Releases are built locally: keep build paths out of the binaries.
+    flags:
+      - -trimpath
     ldflags:
       - -s -w
       - -X main.version={{.Version}}
@@ -45,14 +48,25 @@ changelog:
       - "^test:"
       - "^ci:"
 
-brews:
-  - repository:
+homebrew_casks:
+  - name: hdnsctl
+    repository:
       owner: nicolasacchi
       name: homebrew-tap
+    directory: Casks
     homepage: "https://github.com/nicolasacchi/hdnsctl"
     description: "CLI for Hetzner DNS (Hetzner Cloud API zones and RRSets)"
     license: "MIT"
-    install: |
-      bin.install "hdnsctl"
-    test: |
-      system "#{bin}/hdnsctl", "version"
+    binaries:
+      - hdnsctl
+    completions:
+      bash: completions/hdnsctl.bash
+      zsh: completions/_hdnsctl
+      fish: completions/hdnsctl.fish
+    hooks:
+      post:
+        # The binaries are not signed/notarized: drop the quarantine bit.
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/hdnsctl"]
+          end

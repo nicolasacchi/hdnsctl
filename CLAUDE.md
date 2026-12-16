@@ -48,6 +48,9 @@ make vet        # go vet ./...
 - Values in zone-file presentation format; targets absolute with trailing dot;
   TXT as quoted strings of at most 255 bytes
 - `per_page` max 50; `meta.pagination.next_page` drives paging
+- Every `ttl` is 60..2147483647; record actions take at most 50 records
+- RRSet names must not end with the zone name; `import_zonefile` fails while
+  any RRSet is change-protected and its `$TTL` becomes the zone default TTL
 - Mutations return an action; poll `GET /zones/actions/{id}` until success/error
 - `change_ttl` body requires the `ttl` key (number or null)
 - `import_zonefile` replaces all RRSets; file needs SOA and the assigned NS

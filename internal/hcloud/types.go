@@ -162,6 +162,10 @@ type RRSetCreateOpts struct {
 	Labels  map[string]string `json:"labels,omitempty"`
 }
 
+// MaxRecordsPerAction is the "maxItems" of records in set_records,
+// add_records, remove_records and update_records.
+const MaxRecordsPerAction = 50
+
 // SupportedTypes is the RRSet type enum from the spec.
 var SupportedTypes = []string{
 	"A", "AAAA", "CAA", "CNAME", "DS", "HINFO", "HTTPS", "MX", "NS", "PTR",

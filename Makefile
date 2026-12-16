@@ -8,10 +8,10 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.dat
 .PHONY: build install test test-race lint vet fmt clean completions release snapshot
 
 build:
-	go build -ldflags '$(LDFLAGS)' -o $(BINARY) .
+	go build -trimpath -ldflags '$(LDFLAGS)' -o $(BINARY) .
 
 install:
-	go install -ldflags '$(LDFLAGS)' .
+	go install -trimpath -ldflags '$(LDFLAGS)' .
 
 test:
 	go test ./... -count=1

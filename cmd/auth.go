@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -37,7 +38,10 @@ history. The token is never printed, logged or included in errors.`,
 
 func validateToken(ctx context.Context, app *App, tok string) (int, error) {
 	app.redactor.Add(tok)
-	c := app.newClient(tok, true)
+	c, err := app.newClient(tok, true)
+	if err != nil {
+		return 0, err
+	}
 	_, p, err := c.ListZonesPage(ctx, 1, 1)
 	if err != nil {
 		return 0, fmt.Errorf("token validation (GET /zones?per_page=1): %w", err)
@@ -66,7 +70,8 @@ func newAuthLoginCmd(app *App) *cobra.Command {
 GET /zones?per_page=1.
 
   --token-file <path>      store the path of a token file (recommended;
-                           the file must not be readable by group/others)
+                           the file must not be readable by group/others;
+                           a relative path is stored as an absolute one)
   --token-command <cmd>    store a command whose stdout is the token
   (neither)                prompt for the token without echo and store it
                            inline in the config file (mode 0600)
@@ -74,7 +79,7 @@ GET /zones?per_page=1.
 With --token-file and --token-command only the reference is stored, never
 the secret.`,
 		Example: `  # Token in a private file (recommended)
-  install -m 600 /dev/null ~/.config/hdnsctl/token && $EDITOR ~/.config/hdnsctl/token
+  install -m 700 -d ~/.config/hdnsctl && install -m 600 /dev/null ~/.config/hdnsctl/token && $EDITOR ~/.config/hdnsctl/token
   hdnsctl auth login --token-file ~/.config/hdnsctl/token
 
   # Token printed by a password manager
@@ -96,6 +101,13 @@ the secret.`,
 			var tok string
 			switch {
 			case tokenFile != "":
+				// Keep "~/..." as written; store any other relative path as
+				// absolute, so later runs from another directory find it.
+				if tokenFile != "~" && !strings.HasPrefix(tokenFile, "~/") && !filepath.IsAbs(tokenFile) {
+					if tokenFile, err = filepath.Abs(tokenFile); err != nil {
+						return fmt.Errorf("token file: %w", err)
+					}
+				}
 				tok, err = config.ReadTokenFile(tokenFile)
 				if err != nil {
 					return err
@@ -185,7 +197,8 @@ func newAuthStatusCmd(app *App) *cobra.Command {
 		Use:   "status",
 		Short: "Show where the token comes from (never the token itself)",
 		Long: `Show which token source applies. The token is never shown, not even
-partially. token_command is not executed; use 'hdnsctl auth test' for that.`,
+partially. token_command is not executed; use 'hdnsctl auth test' for that.
+Exits 1 when the configured token file cannot be used.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, _, err := app.loader.Source()
@@ -194,13 +207,20 @@ partially. token_command is not executed; use 'hdnsctl auth test' for that.`,
 			}
 			res := statusResult{Source: s.String(), Kind: s.Kind, Path: s.Path, Command: s.Command,
 				ConfigPath: s.ConfigPath, Configured: s.Kind != config.SourceNone, Endpoint: app.endpoint()}
+			var broken error
 			if s.Kind == config.SourceTokenFile || s.Kind == config.SourceEnvTokenFile {
 				_, ferr := config.ReadTokenFile(s.Path)
 				ok := ferr == nil
 				res.FileReadable = &ok
 				if ferr != nil {
 					res.FileError = ferr.Error()
+					broken = fmt.Errorf("the configured token file cannot be used: %w", ferr)
 				}
+			}
+			const brokenHint = "fix the file (chmod 600, path) or run 'hdnsctl auth login --token-file <absolute path>'"
+			if broken != nil && (app.AgentMode || app.Output.Format() != output.FormatTable) {
+				app.Output.PrintFailure(res, nil, broken, brokenHint)
+				return reported(broken)
 			}
 			if app.Output.Format() == output.FormatTable && !app.AgentMode {
 				w := app.out
@@ -216,6 +236,10 @@ partially. token_command is not executed; use 'hdnsctl auth test' for that.`,
 				}
 				if !res.Configured {
 					fmt.Fprintln(w, "Not configured: run 'hdnsctl auth login --token-file <path>' or set HCLOUD_TOKEN.")
+				}
+				if broken != nil {
+					app.Output.PrintError(broken, brokenHint)
+					return reported(broken)
 				}
 				return nil
 			}

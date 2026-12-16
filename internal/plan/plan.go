@@ -75,6 +75,17 @@ type Plan struct {
 	IgnoredLive []string           `json:"ignored_live,omitempty" yaml:"ignored_live,omitempty"`
 	Unsupported []zonefile.Dropped `json:"unsupported,omitempty" yaml:"unsupported,omitempty"`
 	Warnings    []string           `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	// Blockers are problems that would make the API reject a step of the
+	// plan; apply refuses to start while there are any.
+	Blockers []string `json:"blockers,omitempty" yaml:"blockers,omitempty"`
+}
+
+// Blocked returns an error describing the blockers, or nil.
+func (p *Plan) Blocked() error {
+	if len(p.Blockers) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the plan for %s cannot be applied (%d problem(s)): %s", p.Zone, len(p.Blockers), strings.Join(p.Blockers, "; "))
 }
 
 // HasChanges reports whether applying the plan would mutate anything.
@@ -138,6 +149,9 @@ func Ignore(name, typ string, manageApexNS bool) bool {
 // domain-name targets compare as lower-case FQDNs.
 func Compute(zone string, desired *zonefile.Parsed, live Live, opts Options) (*Plan, error) {
 	zone = zonefile.NormalizeZone(zone)
+	if err := desired.CheckAPI(); err != nil {
+		return nil, err
+	}
 	p := &Plan{Zone: zone, Prune: opts.Prune, ZoneTTL: live.ZoneTTL,
 		Ignored: desired.Dropped, Unsupported: desired.Unsupported, Warnings: append([]string(nil), desired.Warnings...)}
 
@@ -216,6 +230,9 @@ func Compute(zone string, desired *zonefile.Parsed, live Live, opts Options) (*P
 		} else {
 			p.Summary.Unchanged++
 		}
+		if !c.ValuesChanged && d.Type == "TXT" && !sameTXTLayout(d.Values, lv) {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s: the live TXT data equals the file but is split into different character-strings; TXT is compared by concatenated data, so this is not a change", key))
+		}
 	}
 
 	var extra []string
@@ -235,6 +252,8 @@ func Compute(zone string, desired *zonefile.Parsed, live Live, opts Options) (*P
 		p.Changes = append(p.Changes, Change{Kind: kind, Name: strings.ToLower(l.Name), Type: strings.ToUpper(l.Type),
 			OldTTL: &eff, OldTTLDefault: isDefault, OldValues: values(l), Remove: values(l), Protected: l.Protection.Change})
 	}
+
+	p.Blockers = append(p.Blockers, cnameConflicts(desired, p, liveBy, opts)...)
 
 	sort.SliceStable(p.Changes, func(i, j int) bool {
 		a, b := p.Changes[i], p.Changes[j]
@@ -264,6 +283,87 @@ func Compute(zone string, desired *zonefile.Parsed, live Live, opts Options) (*P
 	return p, nil
 }
 
+// sameTXTLayout reports whether two TXT value sets have the same
+// character-string layouts.
+func sameTXTLayout(a, b []string) bool {
+	layouts := func(vals []string) []string {
+		var out []string
+		for _, v := range vals {
+			l, err := zonefile.TXTLayout(v)
+			if err != nil {
+				l = "\x00unparseable:" + v
+			}
+			out = append(out, l)
+		}
+		sort.Strings(out)
+		return dedupe(out)
+	}
+	return zonefile.EqualSets(layouts(a), layouts(b))
+}
+
+// cnameConflicts finds names that would hold a CNAME next to other data
+// after the plan ran (RFC 1034 3.6.2, RFC 2181 10.1): the desired RRSets
+// plus the live RRSets the plan keeps (skip-delete without --prune, and the
+// SOA/apex NS it never touches). A conflict that a create of the plan would
+// introduce is a blocker: the API refuses that create after earlier steps
+// already ran.
+func cnameConflicts(desired *zonefile.Parsed, p *Plan, liveBy map[string]hcloud.RRSet, opts Options) []string {
+	final := map[string]map[string]bool{}
+	add := func(name, typ string) {
+		if final[name] == nil {
+			final[name] = map[string]bool{}
+		}
+		final[name][typ] = true
+	}
+	for _, d := range desired.RRSets {
+		if !Ignore(d.Name, d.Type, opts.ManageApexNS) {
+			add(d.Name, d.Type)
+		}
+	}
+	created := map[string]bool{}
+	for _, c := range p.Changes {
+		switch c.Kind {
+		case SkipDelete:
+			add(c.Name, c.Type)
+		case Create:
+			created[c.Name] = true
+		}
+	}
+	for _, key := range p.IgnoredLive {
+		if i := strings.LastIndex(key, "/"); i > 0 {
+			add(key[:i], key[i+1:])
+		}
+	}
+	var names []string
+	for n, types := range final {
+		if types["CNAME"] && len(types) > 1 && created[n] {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	var out []string
+	for _, n := range names {
+		var others []string
+		for t := range final[n] {
+			if t != "CNAME" {
+				others = append(others, t)
+			}
+		}
+		sort.Strings(others)
+		msg := fmt.Sprintf("%s would have a CNAME next to %s (a CNAME cannot coexist with other data)", n, strings.Join(others, ", "))
+		kept := false
+		for _, t := range others {
+			_, isLive := liveBy[n+"/"+t]
+			kept = kept || isLive
+		}
+		if kept && !opts.Prune {
+			msg += "; add the conflicting RRSets to the file or delete them (--prune)"
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
 func dedupe(s []string) []string {
 	out := s[:0]
 	for i, v := range s {
@@ -278,6 +378,8 @@ func dedupe(s []string) []string {
 type API interface {
 	CreateRRSet(ctx context.Context, zone string, opts hcloud.RRSetCreateOpts) (*hcloud.RRSet, *hcloud.Action, error)
 	SetRRSetRecords(ctx context.Context, zone, name, typ string, records []hcloud.Record) (*hcloud.Action, error)
+	AddRRSetRecords(ctx context.Context, zone, name, typ string, ttl *int, records []hcloud.Record) (*hcloud.Action, error)
+	RemoveRRSetRecords(ctx context.Context, zone, name, typ string, records []hcloud.Record) (*hcloud.Action, error)
 	ChangeRRSetTTL(ctx context.Context, zone, name, typ string, ttl *int) (*hcloud.Action, error)
 	DeleteRRSet(ctx context.Context, zone, name, typ string) (*hcloud.Action, error)
 	WaitForAction(ctx context.Context, a *hcloud.Action) (*hcloud.Action, error)
@@ -336,8 +438,13 @@ func Apply(ctx context.Context, api API, p *Plan, progress func(Step)) (*Result,
 			err = wait(ctx, api, a, err, &st)
 		case Update:
 			if c.ValuesChanged {
-				a, e := api.SetRRSetRecords(ctx, p.Zone, c.Name, c.Type, records(c.Values))
-				err = wait(ctx, api, a, e, &st)
+				var liveTTL *int
+				if c.OldTTL != nil && !c.OldTTLDefault {
+					liveTTL = hcloud.Ptr(int(*c.OldTTL))
+				}
+				var ids []int64
+				ids, err = ReplaceRecords(ctx, api, p.Zone, c.Name, c.Type, c.Values, c.Add, c.Remove, liveTTL)
+				st.Actions = append(st.Actions, ids...)
 			}
 			if err == nil && c.TTLChanged && c.TTL != nil {
 				a, e := api.ChangeRRSetTTL(ctx, p.Zone, c.Name, c.Type, hcloud.Ptr(int(*c.TTL)))
@@ -364,6 +471,58 @@ func Apply(ctx context.Context, api API, p *Plan, progress func(Step)) (*Result,
 		}
 	}
 	return res, firstErr
+}
+
+// ReplaceRecords makes an existing RRSet hold exactly values. Up to 50
+// values it is one set_records call. set_records, add_records and
+// remove_records accept at most 50 records ("maxItems": 50), so a larger
+// RRSet is changed with add_records for the new values, then
+// remove_records for the old ones, in batches of 50 (adding first: the
+// RRSet is never empty). liveTTL is the RRSet's own TTL (nil = zone
+// default); add_records requires it to match. It returns the action IDs.
+func ReplaceRecords(ctx context.Context, api API, zone, name, typ string, values, add, remove []string, liveTTL *int) ([]int64, error) {
+	var ids []int64
+	run := func(a *hcloud.Action, err error) error {
+		if err != nil {
+			return err
+		}
+		if a == nil {
+			return nil
+		}
+		ids = append(ids, a.ID)
+		_, err = api.WaitForAction(ctx, a)
+		return err
+	}
+	if len(values) <= hcloud.MaxRecordsPerAction {
+		a, err := api.SetRRSetRecords(ctx, zone, name, typ, records(values))
+		return ids, run(a, err)
+	}
+	for _, b := range Batches(add, hcloud.MaxRecordsPerAction) {
+		a, err := api.AddRRSetRecords(ctx, zone, name, typ, liveTTL, records(b))
+		if err := run(a, err); err != nil {
+			return ids, err
+		}
+	}
+	for _, b := range Batches(remove, hcloud.MaxRecordsPerAction) {
+		a, err := api.RemoveRRSetRecords(ctx, zone, name, typ, records(b))
+		if err := run(a, err); err != nil {
+			return ids, err
+		}
+	}
+	return ids, nil
+}
+
+// Batches splits values into slices of at most n.
+func Batches(values []string, n int) [][]string {
+	var out [][]string
+	for len(values) > n {
+		out = append(out, values[:n])
+		values = values[n:]
+	}
+	if len(values) > 0 {
+		out = append(out, values)
+	}
+	return out
 }
 
 func wait(ctx context.Context, api API, a *hcloud.Action, err error, st *Step) error {

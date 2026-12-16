@@ -248,8 +248,112 @@ func TestDuplicateValuesCollapsed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := byKey(p)["@/TXT"].Values; len(v) != 1 || v[0] != `"ab"` {
+	// Equal concatenated data is one value; the first spelling is kept.
+	if v := byKey(p)["@/TXT"].Values; len(v) != 1 || v[0] != `"a" "b"` {
 		t.Fatalf("values = %v", v)
+	}
+}
+
+// Regression: multi-string TXT used to be merged into one string
+// ("path=/" "u=admin" -> "path=/u=admin"), changing DNS-SD data.
+func TestTXTStringBoundariesPreserved(t *testing.T) {
+	long := strings.Repeat("k", 300)
+	p, err := ParseString("_http._tcp 300 IN TXT \"path=/\" \"u=admin\"\nlong 300 IN TXT \""+long+"\"\n", "example.com", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := byKey(p)
+	if v := m["_http._tcp/TXT"].Values; len(v) != 1 || v[0] != `"path=/" "u=admin"` {
+		t.Fatalf("multi-string TXT = %v", v)
+	}
+	if v := m["long/TXT"].Values; len(v) != 1 || v[0] != `"`+long[:255]+`" "`+long[255:]+`"` {
+		t.Fatalf("long TXT = %v", v)
+	}
+	// Comparison stays by concatenated data (no false diffs) ...
+	a, _ := CanonicalValue("TXT", `"path=/" "u=admin"`, "example.com")
+	b, _ := CanonicalValue("TXT", `"path=/u=admin"`, "example.com")
+	if a != b {
+		t.Fatalf("canonical keys differ: %q %q", a, b)
+	}
+	// ... while the layout tells the boundaries apart.
+	la, _ := TXTLayout(`"path=/" "u=admin"`)
+	lb, _ := TXTLayout(`"path=/u=admin"`)
+	lc, _ := TXTLayout(`"path=/"   "u=admin"`)
+	if la == lb || la != lc {
+		t.Fatalf("layouts: %q %q %q", la, lb, lc)
+	}
+	// A single long string and its 255-octet split have the same layout.
+	l1, _ := TXTLayout(FormatTXT([]byte(long)))
+	l2, _ := TXTLayout(`"` + long[:255] + `" "` + long[255:] + `"`)
+	if l1 != l2 {
+		t.Fatal("255-octet split must not change the layout")
+	}
+	if n, err := NormalizeValue("TXT", `"a=1" "b=2"`, "example.com"); err != nil || n != `"a=1" "b=2"` {
+		t.Fatalf("NormalizeValue = %q %v", n, err)
+	}
+}
+
+func TestSPFGlueWarning(t *testing.T) {
+	p, err := ParseString("@ 300 IN TXT v=spf1 -all\n", "example.com", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := byKey(p)["@/TXT"].Values; len(v) != 1 || v[0] != `"v=spf1" "-all"` {
+		t.Fatalf("values = %v", v)
+	}
+	if len(p.Warnings) != 1 || !strings.Contains(p.Warnings[0], `"v=spf1-all"`) {
+		t.Fatalf("warnings = %v", p.Warnings)
+	}
+	for _, ok := range []string{
+		`@ 300 IN TXT "v=spf1 a mx" " include:example.net -all"`,
+		`@ 300 IN TXT "v=spf1 -all"`,
+		`@ 300 IN TXT "path=/" "u=admin"`,
+	} {
+		p, err := ParseString(ok+"\n", "example.com", Options{})
+		if err != nil || len(p.Warnings) != 0 {
+			t.Errorf("%s: warnings %v err %v", ok, p.Warnings, err)
+		}
+	}
+}
+
+// Regression: TTLs the API rejects (and names repeating the zone) used to
+// pass plan and fail half-way through apply.
+func TestCheckAPI(t *testing.T) {
+	bad := "a 0 IN A 192.0.2.1\nb 30 IN A 192.0.2.2\nc 3000000000 IN A 192.0.2.3\nexample.com 300 IN A 192.0.2.4\nok 60 IN A 192.0.2.5\n"
+	p, err := ParseString(bad, "example.com", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.CheckAPI()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"a/A: TTL 0", "b/A: TTL 30", "c/A: TTL 3000000000", "example.com/A: the name ends with the zone name", "4 RRSet(s)"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q:\n%v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "ok/A") {
+		t.Errorf("TTL 60 is valid: %v", err)
+	}
+	found := false
+	for _, w := range p.Warnings {
+		found = found || strings.Contains(w, "missing trailing dot")
+	}
+	if !found {
+		t.Errorf("parse warnings lack the name hint: %v", p.Warnings)
+	}
+	// --default-ttl below the minimum is caught when it is used.
+	p, _ = ParseString("d IN A 192.0.2.1\n", "example.com", Options{DefaultTTL: 10})
+	if err := p.CheckAPI(); err == nil || !strings.Contains(err.Error(), "d/A: TTL 10") {
+		t.Fatalf("default TTL 10: %v", err)
+	}
+	p, _ = ParseString(readFixture(t, "google-example-com.zone"), "example.com", Options{})
+	if err := p.CheckAPI(); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	if CheckTTL("TTL", 59) == nil || CheckTTL("TTL", 2147483648) == nil || CheckTTL("TTL", 2147483647) != nil {
+		t.Fatal("CheckTTL bounds")
 	}
 }
 

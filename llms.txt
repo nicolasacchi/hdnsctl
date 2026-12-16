@@ -26,7 +26,8 @@ No --token flag. The token is never printed (auth status shows only the source).
 
 Auto-enabled by CLAUDECODE, CLAUDE_CODE, CURSOR_AGENT, CURSOR, CODEX, OPENAI_CODEX, AIDER, GITHUB_COPILOT, COPILOT_AGENT, CONTINUE_AGENT, AMAZON_Q, FORCE_AGENT_MODE, HDNSCTL_AGENT_MODE (=1/true) or --agent.
 Output: one JSON envelope {"success", "data", "error", "hint", "command"}.
-Agent mode does NOT imply --yes: destructive operations are refused without it.
+Agent mode does NOT imply --yes: destructive operations are refused without it (show the plan/--dry-run to the user and add --yes only after they approve).
+Destructive: zones delete, zones import, records remove, records delete, records set when it removes values, apply with --prune/deletions/removed values.
 
 ## Output
 
@@ -38,7 +39,7 @@ hdnsctl zones list [--name Z] | get Z | nameservers Z
 hdnsctl zones create D [--ttl N] [--from-file f.zone] [--keep-soa] [--keep-apex-ns]
 hdnsctl zones delete Z --yes | export Z [-f out] | import Z file --yes | protect Z | unprotect Z
 hdnsctl records list Z [--type T] [--name N] | get Z N T
-hdnsctl records set Z N T --value V... [--ttl N]     (create, or set_records + change_ttl)
+hdnsctl records set Z N T --value V... [--ttl N]     (create, or set_records + change_ttl; --yes if it removes values)
 hdnsctl records add Z N T --value V... [--ttl N]
 hdnsctl records remove Z N T --value V... --yes | delete Z N T --yes
 hdnsctl plan Z -f desired.zone [--prune] [--manage-apex-ns] [--empty] [--detailed-exitcode]
@@ -55,12 +56,15 @@ Names: relative, "@" = apex; FQDNs accepted.
 - plan and --dry-run send no mutating request.
 - SOA always ignored; apex NS ignored unless --manage-apex-ns.
 - Deletes only with --prune; otherwise reported as skip-delete.
-- Semantic comparison: case-insensitive names, order-insensitive sets, TXT by concatenated strings, targets as FQDN, MX by (pref,target); live ttl null = zone default.
+- Semantic comparison: case-insensitive names, order-insensitive sets, TXT by concatenated strings, targets as FQDN, MX by (pref,target); live ttl null = zone default. TXT strings are sent as written.
+- TTL 60..2147483647 and names not ending with the zone name are checked before any request; plan blockers (CNAME next to kept data) make plan exit 1 and apply refuse.
+- RRSets over 50 values are changed in batches of 50 (API maxItems).
 - TTL default: $TTL, else previous record TTL, else --default-ttl (3600).
 - zones create --from-file / import drop the file's SOA and apex NS (printed); import injects Hetzner SOA + assigned NS.
+- verify: records below an in-zone delegation are "below-zone-cut" (not a failure). delegation --expect-hetzner fails on lame Hetzner NS too.
 - capture cannot enumerate zones: check its output against the provider panel.
 - Hetzner deletes zones not delegated to Hetzner for more than 28 days.
 
 ## Exit codes
 
-0 ok, 1 error/mismatch/refused, 2 plan --detailed-exitcode with changes, 3 internal error.
+0 ok, 1 error/mismatch/refused/blocked, 2 plan --detailed-exitcode with changes, 3 internal error.

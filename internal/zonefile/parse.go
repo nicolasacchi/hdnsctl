@@ -18,6 +18,21 @@ import (
 // default zone TTL ("default": 3600).
 const DefaultTTL uint32 = 3600
 
+// TTL bounds of the API for RRSets and zones: "Must be in between 60s and
+// 2147483647s" (minimum/maximum of every ttl field in the spec).
+const (
+	MinTTL uint32 = 60
+	MaxTTL uint32 = 2147483647
+)
+
+// CheckTTL returns an error when ttl is outside the API range.
+func CheckTTL(what string, ttl int64) error {
+	if ttl < int64(MinTTL) || ttl > int64(MaxTTL) {
+		return fmt.Errorf("%s %d is outside the range the Hetzner API accepts (%d..%d)", what, ttl, MinTTL, MaxTTL)
+	}
+	return nil
+}
+
 // RRSet is a desired RRSet: API name ("@" = apex), type, the effective TTL
 // resolved by BIND rules, and values in API format.
 type RRSet struct {
@@ -148,6 +163,11 @@ func ParseString(content, zone string, opts Options) (*Parsed, error) {
 		}
 		g.keys[ck] = true
 		g.rrset.Values = append(g.rrset.Values, APIValue(rr))
+		if t, ok := rr.(*dns.TXT); ok {
+			if w := spfGlueWarning(key, txtParts(t.Txt)); w != "" {
+				p.Warnings = append(p.Warnings, w)
+			}
+		}
 	}
 	if err := zp.Err(); err != nil {
 		return nil, fmt.Errorf("parse zone file: %w", err)
@@ -158,6 +178,9 @@ func ParseString(content, zone string, opts Options) (*Parsed, error) {
 	for _, key := range order {
 		g := groups[key]
 		rs := g.rrset
+		if endsWithZone(rs.Name, zone) {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s: owner %s.%s. repeats the zone name (missing trailing dot?)", key, rs.Name, zone))
+		}
 		if len(g.ttlSet) > 1 {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("%s has records with different TTLs; using the lowest (%d)", key, rs.TTL))
 		}
@@ -193,6 +216,58 @@ func ParseString(content, zone string, opts Options) (*Parsed, error) {
 	}
 	sort.Strings(p.Warnings)
 	return p, nil
+}
+
+// endsWithZone reports whether an API name equals or ends with the zone
+// name, which the API rejects ("must not end with a dot or the Zone name").
+// In a zone file it almost always means a missing trailing dot
+// ("example.com" instead of "example.com." or "@").
+func endsWithZone(name, zone string) bool {
+	return name == zone || strings.HasSuffix(name, "."+zone)
+}
+
+// spfGlueWarning flags an SPF policy that fits in one string but is split
+// into several without a space at a boundary: SPF readers join the strings
+// without adding spaces (RFC 7208 3.3), so unquoted "v=spf1 -all" in a zone
+// file becomes "v=spf1-all".
+func spfGlueWarning(key string, parts [][]byte) string {
+	if len(parts) < 2 {
+		return ""
+	}
+	var all []byte
+	for _, p := range parts {
+		all = append(all, p...)
+	}
+	if len(all) > MaxTXTChunk || !strings.HasPrefix(strings.ToLower(string(all)), "v=spf1") {
+		return ""
+	}
+	for i := 0; i+1 < len(parts); i++ {
+		a, b := parts[i], parts[i+1]
+		if len(a) > 0 && len(b) > 0 && a[len(a)-1] != ' ' && b[0] != ' ' {
+			return fmt.Sprintf("%s: SPF policy is split into %d strings without a space at a boundary; SPF readers join them as %q (quote the whole policy as one string)", key, len(parts), string(all))
+		}
+	}
+	return ""
+}
+
+// CheckAPI returns an error listing the RRSets the Hetzner API would reject:
+// a TTL outside 60..2147483647, or a name that ends with the zone name.
+// plan, apply, zones create and zones import call it before any request so
+// that a run never stops half-way on a predictable 422.
+func (p *Parsed) CheckAPI() error {
+	var probs []string
+	for _, rs := range p.RRSets {
+		if err := CheckTTL("TTL", int64(rs.TTL)); err != nil {
+			probs = append(probs, fmt.Sprintf("%s: %v", rs.Key(), err))
+		}
+		if endsWithZone(rs.Name, p.Zone) {
+			probs = append(probs, fmt.Sprintf("%s: the name ends with the zone name (owner %s.%s.); write the apex as @ or end absolute names with a dot", rs.Key(), rs.Name, p.Zone))
+		}
+	}
+	if len(probs) > 0 {
+		return fmt.Errorf("the zone file has %d RRSet(s) the Hetzner API would reject:\n  %s", len(probs), strings.Join(probs, "\n  "))
+	}
+	return nil
 }
 
 func dropped(rs RRSet, reason string) Dropped {

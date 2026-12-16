@@ -87,7 +87,7 @@ func newAPI(t *testing.T) *mockapi.Server {
 func TestPlanAndDryRunSendNoMutatingRequests(t *testing.T) {
 	s := newAPI(t)
 	s.AddRRSet("example.com", "old", "TXT", hcloud.Ptr(300), `"bye"`)
-	s.AddRRSet("example.com", "www", "A", hcloud.Ptr(300), "192.0.2.1")
+	s.AddRRSet("example.com", "web", "A", hcloud.Ptr(300), "192.0.2.1")
 	s.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
 		if r.Method != http.MethodGet {
 			t.Errorf("mutating request reached the API: %s %s", r.Method, r.URL.Path)
@@ -106,10 +106,11 @@ func TestPlanAndDryRunSendNoMutatingRequests(t *testing.T) {
 		{"zones", "import", "example.com", fx("google-example-com.zone"), "--dry-run", "--yes"},
 		{"zones", "delete", "example.com", "--dry-run", "--yes"},
 		{"zones", "protect", "example.com", "--dry-run"},
-		{"records", "set", "example.com", "www", "A", "--value", "192.0.2.2", "--ttl", "600", "--dry-run"},
+		{"records", "set", "example.com", "web", "A", "--value", "192.0.2.2", "--ttl", "600", "--dry-run"},
+		{"--agent", "records", "set", "example.com", "web", "A", "--value", "192.0.2.2", "--dry-run"},
 		{"records", "set", "example.com", "new", "A", "--value", "192.0.2.3", "--dry-run"},
-		{"records", "add", "example.com", "www", "A", "--value", "192.0.2.4", "--dry-run"},
-		{"records", "remove", "example.com", "www", "A", "--value", "192.0.2.1", "--dry-run", "--yes"},
+		{"records", "add", "example.com", "web", "A", "--value", "192.0.2.4", "--dry-run"},
+		{"records", "remove", "example.com", "web", "A", "--value", "192.0.2.1", "--dry-run", "--yes"},
 		{"records", "delete", "example.com", "old", "TXT", "--dry-run", "--yes"},
 	}
 	for _, args := range cases {
@@ -124,6 +125,12 @@ func TestPlanAndDryRunSendNoMutatingRequests(t *testing.T) {
 	r := run(t, runOpts{env: e}, "apply", "example.com", "-f", fx("google-example-com.zone"), "--prune", "--dry-run", "--yes")
 	if !strings.Contains(r.out, "+ create www/CNAME") || !strings.Contains(r.out, "- delete old/TXT") || !strings.Contains(r.out, "Dry run") {
 		t.Fatalf("dry-run output:\n%s", r.out)
+	}
+	// records set --dry-run shows the values it would remove.
+	r = run(t, runOpts{env: agentEnv(s)}, "records", "set", "example.com", "web", "A", "--value", "192.0.2.2", "--dry-run")
+	data := envelope(t, r.out)["data"].(map[string]any)
+	if rm, _ := data["removed"].([]any); len(rm) != 1 || rm[0] != "192.0.2.1" {
+		t.Fatalf("dry-run removed = %v", data)
 	}
 }
 
@@ -178,6 +185,7 @@ func TestAgentModeRefusesDestructiveWithoutYes(t *testing.T) {
 	refused := [][]string{
 		{"records", "delete", "example.com", "old", "TXT"},
 		{"records", "remove", "example.com", "old", "TXT", "--value", "bye"},
+		{"records", "set", "example.com", "old", "TXT", "--value", "hello"},
 		{"zones", "delete", "example.com"},
 		{"zones", "import", "example.com", fx("google-example-com.zone")},
 		{"apply", "example.com", "-f", fx("google-example-com.zone"), "--prune"},
@@ -189,7 +197,7 @@ func TestAgentModeRefusesDestructiveWithoutYes(t *testing.T) {
 			continue
 		}
 		env := envelope(t, r.out)
-		if env["success"] != false || !strings.Contains(env["error"].(string), "without --yes") || !strings.Contains(env["hint"].(string), "--yes") {
+		if env["success"] != false || !strings.Contains(env["error"].(string), "without --yes") || !strings.Contains(env["hint"].(string), "only after they approve") {
 			t.Errorf("%v: envelope = %v", args, env)
 		}
 	}
@@ -224,10 +232,10 @@ func TestAgentApplyAdditiveProceeds(t *testing.T) {
 	}
 	// Now a value change that removes records needs --yes.
 	f := filepath.Join(t.TempDir(), "z.zone")
-	os.WriteFile(f, []byte("www 300 IN A 192.0.2.77\n"), 0o600)
+	os.WriteFile(f, []byte("w2 300 IN A 192.0.2.77\n"), 0o600)
 	before := len(s.MutatingRequests())
 	r = run(t, runOpts{env: agentEnv(s)}, "apply", "example.com", "-f", f)
-	if r.code != 0 { // www/CNAME -> new www/A is a create; CNAME kept (skip-delete)
+	if r.code != 0 { // new w2/A is a create; the other RRSets are kept (skip-delete)
 		t.Fatalf("%d\n%s", r.code, r.all())
 	}
 	s.AddRRSet("example.com", "multi", "A", nil, "192.0.2.10", "192.0.2.11")
@@ -409,9 +417,19 @@ func TestRecordsSet(t *testing.T) {
 	if r.code != 0 || len(mut()) != 1 || !strings.Contains(r.out, "already up to date") {
 		t.Fatalf("no-op: %d %d\n%s", r.code, len(mut()), r.all())
 	}
+	// Replacing values removes 192.0.2.1: destructive, needs --yes.
 	r = run(t, runOpts{env: e}, "records", "set", "example.com", "www", "A", "--value", "192.0.2.2", "--value", "192.0.2.3", "--ttl", "600")
-	if r.code != 0 || len(mut()) != 3 {
+	if r.code != 1 || len(mut()) != 1 || !strings.Contains(r.err, "without --yes") {
+		t.Fatalf("replace without --yes: %d %d\n%s", r.code, len(mut()), r.all())
+	}
+	r = run(t, runOpts{env: e}, "records", "set", "example.com", "www", "A", "--value", "192.0.2.2", "--value", "192.0.2.3", "--ttl", "600", "--yes")
+	if r.code != 0 || len(mut()) != 3 || !strings.Contains(r.out, "192.0.2.1") {
 		t.Fatalf("update: %d %d\n%s", r.code, len(mut()), r.all())
+	}
+	// Adding a value only is not destructive.
+	r = run(t, runOpts{env: e}, "records", "set", "example.com", "www", "A", "--value", "192.0.2.2", "--value", "192.0.2.3", "--value", "192.0.2.4")
+	if r.code != 0 || len(mut()) != 4 {
+		t.Fatalf("additive set: %d %d\n%s", r.code, len(mut()), r.all())
 	}
 	if !strings.HasSuffix(mut()[1].Path, "/set_records") || !strings.HasSuffix(mut()[2].Path, "/change_ttl") || strings.TrimSpace(string(mut()[2].Body)) != `{"ttl":600}` {
 		t.Fatalf("calls = %s %s %s", mut()[1].Path, mut()[2].Path, mut()[2].Body)

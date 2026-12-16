@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -246,6 +247,19 @@ func invalidInput(w http.ResponseWriter, field, msg string) {
 		map[string]any{"fields": []map[string]any{{"name": field, "messages": []string{msg}}}})
 }
 
+// TTL bounds of every ttl field in the spec ("minimum": 60,
+// "maximum": 2147483647).
+const (
+	minTTL = 60
+	maxTTL = 2147483647
+)
+
+func badTTL(ttl *int) bool { return ttl != nil && (*ttl < minTTL || *ttl > maxTTL) }
+
+func ttlInvalid(w http.ResponseWriter, field string) {
+	invalidInput(w, field, fmt.Sprintf("must be in between %ds and %ds", minTTL, maxTTL))
+}
+
 func notFound(w http.ResponseWriter, what string) {
 	WriteError(w, http.StatusNotFound, "not_found", what+" not found", nil)
 }
@@ -409,6 +423,16 @@ func (s *Server) createZone(w http.ResponseWriter, body []byte) {
 		WriteError(w, http.StatusConflict, "uniqueness_error", "zone already exists", map[string]any{"fields": []map[string]any{{"name": "name"}}})
 		return
 	}
+	if badTTL(req.TTL) {
+		ttlInvalid(w, "ttl")
+		return
+	}
+	for _, o := range req.RRSets {
+		if badTTL(o.TTL) {
+			ttlInvalid(w, "rrsets.ttl")
+			return
+		}
+	}
 	ttl := 3600
 	if req.TTL != nil {
 		ttl = *req.TTL
@@ -485,6 +509,10 @@ func (s *Server) zoneAction(w http.ResponseWriter, z *zoneState, action string, 
 			invalidInput(w, "ttl", "is required")
 			return
 		}
+		if badTTL(req.TTL) {
+			ttlInvalid(w, "ttl")
+			return
+		}
 		z.zone.TTL = *req.TTL
 		writeJSON(w, http.StatusCreated, map[string]any{"action": s.newAction("change_ttl", z.zone.ID)})
 	case "import_zonefile":
@@ -515,8 +543,18 @@ func (s *Server) zoneAction(w http.ResponseWriter, z *zoneState, action string, 
 // RRSets.
 func (s *Server) importLocked(z *zoneState, content string) (field, msg string) {
 	origin := z.zone.Name + "."
+	zoneTTL := z.zone.TTL
+	// Spec: "A `$TTL` directive may be present, it is used as new default
+	// Zone Time To Live (TTL)".
+	if m := ttlDirective.FindStringSubmatch(content); m != nil {
+		v, err := strconv.Atoi(m[1])
+		if err != nil || badTTL(&v) {
+			return "zonefile", "$TTL must be in between 60s and 2147483647s"
+		}
+		zoneTTL = v
+	}
 	zp := dns.NewZoneParser(strings.NewReader(content), origin, "")
-	zp.SetDefaultTTL(uint32(z.zone.TTL))
+	zp.SetDefaultTTL(uint32(zoneTTL))
 	next := map[string]*hcloud.RRSet{}
 	hasSOA := false
 	ns := map[string]bool{}
@@ -562,9 +600,12 @@ func (s *Server) importLocked(z *zoneState, content string) (field, msg string) 
 		}
 	}
 	z.rrsets = next
+	z.zone.TTL = zoneTTL
 	z.zone.RecordCount = countRecords(z)
 	return "", ""
 }
+
+var ttlDirective = regexp.MustCompile(`(?m)^\$TTL[ \t]+([0-9]+)[ \t]*(;.*)?$`)
 
 func exportZone(z *zoneState) string {
 	var b strings.Builder
@@ -618,6 +659,10 @@ func (s *Server) createRRSet(w http.ResponseWriter, z *zoneState, body []byte) {
 	}
 	if msg, field := validateRRSet(z, req.Name, req.Type, req.Records); msg != "" {
 		invalidInput(w, field, msg)
+		return
+	}
+	if badTTL(req.TTL) {
+		ttlInvalid(w, "ttl")
 		return
 	}
 	key := req.Name + "/" + req.Type
@@ -675,6 +720,14 @@ func (s *Server) rrsetAction(w http.ResponseWriter, z *zoneState, name, typ, act
 		return
 	}
 	switch action {
+	case "set_records", "add_records", "remove_records", "update_records":
+		// Spec: records {"minItems": 1, "maxItems": 50}.
+		if len(records) > hcloud.MaxRecordsPerAction {
+			invalidInput(w, "records", fmt.Sprintf("must not contain more than %d items", hcloud.MaxRecordsPerAction))
+			return
+		}
+	}
+	switch action {
 	case "set_records":
 		if msg, field := validateRRSet(z, name, typ, records); msg != "" {
 			invalidInput(w, field, msg)
@@ -691,6 +744,10 @@ func (s *Server) rrsetAction(w http.ResponseWriter, z *zoneState, name, typ, act
 			var v int
 			json.Unmarshal(r, &v)
 			ttl = &v
+		}
+		if badTTL(ttl) {
+			ttlInvalid(w, "ttl")
+			return
 		}
 		if !exists {
 			rs = &hcloud.RRSet{ID: key, Name: name, Type: typ, TTL: ttl, Labels: map[string]string{}, Zone: z.zone.ID}
@@ -741,8 +798,8 @@ func (s *Server) rrsetAction(w http.ResponseWriter, z *zoneState, name, typ, act
 			rs.TTL = nil
 		} else {
 			var v int
-			if err := json.Unmarshal(r, &v); err != nil || v < 60 {
-				invalidInput(w, "ttl", "must be between 60 and 2147483647")
+			if err := json.Unmarshal(r, &v); err != nil || badTTL(&v) {
+				ttlInvalid(w, "ttl")
 				return
 			}
 			rs.TTL = &v

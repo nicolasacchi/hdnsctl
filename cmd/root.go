@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"time"
 
@@ -68,6 +70,8 @@ type App struct {
 	client    *hcloud.Client
 	token     string
 	version   string
+
+	endpointWarned bool
 
 	// dnsHook adjusts DNS clients (tests point host lookups at local servers).
 	dnsHook func(*dnsq.Client)
@@ -185,6 +189,7 @@ func (a *App) init(cmd *cobra.Command) error {
 		f, err := output.ParseFormat(spec)
 		if err != nil {
 			a.Output = output.NewPrinter(a.out, a.err, format, a.AgentMode, a.flags.noColor)
+			a.Output.SetCommand(cmd.CommandPath())
 			return err
 		}
 		format = f
@@ -222,7 +227,11 @@ func (a *App) API(ctx context.Context) (*hcloud.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	a.client = a.newClient(tok, a.flags.dryRun)
+	c, err := a.newClient(tok, a.flags.dryRun)
+	if err != nil {
+		return nil, err
+	}
+	a.client = c
 	return a.client, nil
 }
 
@@ -232,22 +241,79 @@ func (a *App) ReadOnlyAPI(ctx context.Context) (*hcloud.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.newClient(tok, true), nil
+	return a.newClient(tok, true)
+}
+
+// EnvAllowInsecureEndpoint allows a plain-http API endpoint on a
+// non-loopback host.
+const EnvAllowInsecureEndpoint = "HDNSCTL_ALLOW_INSECURE_ENDPOINT"
+
+// endpointSource returns the API base URL and where it comes from.
+func (a *App) endpointSource() (string, string) {
+	if e := a.io.Getenv(config.EnvEndpoint); e != "" {
+		return e, "env " + config.EnvEndpoint
+	}
+	if f, path, err := a.loader.Load(); err == nil && f.Endpoint != "" {
+		return f.Endpoint, "config " + path
+	}
+	return hcloud.DefaultEndpoint, "default"
 }
 
 func (a *App) endpoint() string {
-	if e := a.io.Getenv(config.EnvEndpoint); e != "" {
-		return e
-	}
-	if f, _, err := a.loader.Load(); err == nil && f.Endpoint != "" {
-		return f.Endpoint
-	}
-	return hcloud.DefaultEndpoint
+	e, _ := a.endpointSource()
+	return e
 }
 
-func (a *App) newClient(token string, readOnly bool) *hcloud.Client {
+// checkEndpoint refuses to send the token in clear text: the endpoint must
+// use https, or plain http on a loopback host (local mocks), unless
+// HDNSCTL_ALLOW_INSECURE_ENDPOINT=1.
+func checkEndpoint(raw string, allowInsecure bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid API endpoint %q (want https://host/path)", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowInsecure || isLoopback(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("refusing to send the API token over plain http to %s: use https (or set %s=1)", u.Host, EnvAllowInsecureEndpoint)
+	}
+	return fmt.Errorf("API endpoint %q: unsupported scheme %q (want https)", raw, u.Scheme)
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// apiEndpoint returns the checked endpoint and warns once on stderr when it
+// is not the default (HCLOUD_ENDPOINT is shared with the hcloud CLI, so a
+// leftover value would silently redirect the token).
+func (a *App) apiEndpoint() (string, error) {
+	e, src := a.endpointSource()
+	if err := checkEndpoint(e, a.io.Getenv(EnvAllowInsecureEndpoint) == "1"); err != nil {
+		return "", fmt.Errorf("%s (from %s)", err, src)
+	}
+	if e != hcloud.DefaultEndpoint && !a.endpointWarned {
+		a.endpointWarned = true
+		a.Output.Warn("using API endpoint %s (from %s), not the default %s", e, src, hcloud.DefaultEndpoint)
+	}
+	return e, nil
+}
+
+func (a *App) newClient(token string, readOnly bool) (*hcloud.Client, error) {
+	endpoint, err := a.apiEndpoint()
+	if err != nil {
+		return nil, err
+	}
 	opts := []hcloud.Option{
-		hcloud.WithEndpoint(a.endpoint()),
+		hcloud.WithEndpoint(endpoint),
 		hcloud.WithLogger(a.Logger),
 		hcloud.WithUserAgent("hdnsctl/" + a.version),
 		hcloud.WithReadOnly(readOnly),
@@ -256,7 +322,7 @@ func (a *App) newClient(token string, readOnly bool) *hcloud.Client {
 	if a.flags.debug {
 		opts = append(opts, hcloud.WithDebug(a.err))
 	}
-	return hcloud.New(token, opts...)
+	return hcloud.New(token, opts...), nil
 }
 
 // DNS returns a DNS query client.
@@ -294,17 +360,54 @@ func hintFor(err error) string {
 	return hcloud.Hint(err)
 }
 
+// agentFlagIn reports whether args contain --agent (before a "--"), for
+// errors raised before flag parsing finished.
+func agentFlagIn(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "--agent", "--agent=true", "--agent=1":
+			return true
+		}
+	}
+	return false
+}
+
+// fallbackPrinter is used when an error happens before PersistentPreRunE
+// (unknown command or flag, wrong number of arguments): agent mode is
+// decided from the environment and the raw arguments.
+func (a *App) fallbackPrinter(args []string, cmd *cobra.Command) *output.Printer {
+	agentMode := a.AgentMode || agent.DetectWith(a.io.Getenv) != "" || agentFlagIn(args)
+	p := output.NewPrinter(a.out, a.err, output.FormatTable, agentMode, true)
+	if cmd != nil {
+		p.SetCommand(cmd.CommandPath())
+	}
+	return p
+}
+
 // Run executes the command tree with args and returns the exit code.
 func Run(root *cobra.Command, app *App, args []string) (code int) {
+	var cmd *cobra.Command
 	defer func() {
 		if r := recover(); r != nil {
 			// Never print the panic value raw: it could hold the token.
-			fmt.Fprintf(app.err, "internal error: %s\n", app.redactor.String(fmt.Sprint(r)))
+			err := errors.New("internal error: " + app.redactor.String(fmt.Sprint(r)))
+			p := app.Output
+			if p == nil {
+				p = app.fallbackPrinter(args, cmd)
+			}
+			if p.AgentMode() {
+				p.PrintError(err, "this is a bug in hdnsctl; re-run with --debug and report it")
+			} else {
+				fmt.Fprintln(app.err, err.Error())
+			}
 			code = 3
 		}
 	}()
 	root.SetArgs(args)
-	err := root.Execute()
+	var err error
+	cmd, err = root.ExecuteC()
 	if err == nil {
 		return 0
 	}
@@ -321,10 +424,19 @@ func Run(root *cobra.Command, app *App, args []string) (code int) {
 		return code
 	}
 	p := app.Output
+	hint := hintFor(err)
 	if p == nil {
-		p = output.NewPrinter(app.out, app.err, output.FormatTable, agent.DetectWith(app.io.Getenv) != "", true)
+		// Cobra failed before PersistentPreRunE: a usage error.
+		p = app.fallbackPrinter(args, cmd)
+		if hint == "" {
+			path := "hdnsctl"
+			if cmd != nil {
+				path = cmd.CommandPath()
+			}
+			hint = "run '" + path + " --help' for usage"
+		}
 	}
-	p.PrintError(err, hintFor(err))
+	p.PrintError(err, hint)
 	return code
 }
 

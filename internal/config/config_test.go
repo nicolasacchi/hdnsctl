@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const secret = "cfg-secret-token-0123456789"
@@ -117,6 +118,35 @@ func TestTokenCommand(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "progress") {
 		t.Errorf("stderr not passed through: %q", stderr.String())
+	}
+}
+
+// Regression: a child left behind by sh kept stdout open, so the timeout
+// was reported but Run blocked until that child exited.
+func TestTokenCommandTimeoutDoesNotWaitForChildren(t *testing.T) {
+	l, _ := loader(t, nil)
+	l.CmdTimeout = 300 * time.Millisecond
+	l.Stderr = &bytes.Buffer{}
+	start := time.Now()
+	_, err := l.RunTokenCommand(context.Background(), "sleep 6; echo "+secret)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err = %v", err)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("RunTokenCommand took %s despite a 300ms timeout", elapsed)
+	}
+}
+
+// Regression: a relative token_file was resolved against the current
+// directory, so it broke as soon as hdnsctl ran from elsewhere.
+func TestRelativeTokenFileIsRelativeToConfig(t *testing.T) {
+	l, dir := loader(t, nil)
+	writeFile(t, filepath.Join(dir, "token"), secret+"\n", 0o600)
+	writeFile(t, filepath.Join(dir, "config.yaml"), "token_file: token\n", 0o600)
+	tok, s, err := l.Token(context.Background())
+	if err != nil || tok != secret || s.Path != filepath.Join(dir, "token") {
+		t.Fatalf("source=%v err=%v", s, err)
 	}
 }
 

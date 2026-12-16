@@ -125,6 +125,9 @@ func (v planView) Table(w io.Writer) error {
 	for _, warn := range p.Warnings {
 		fmt.Fprintf(w, "Warning: %s\n", warn)
 	}
+	for _, b := range p.Blockers {
+		fmt.Fprintf(w, "Blocker: %s\n", b)
+	}
 	if len(p.Changes) == 0 {
 		fmt.Fprintf(w, "No changes: zone %s matches the file (%d RRSets unchanged).\n", p.Zone, p.Summary.Unchanged)
 		return nil
@@ -201,7 +204,11 @@ func (v verifyView) Table(w io.Writer) error {
 		fmt.Fprintf(w, "Not checked: %s/%s (%s)\n", d.Name, d.Type, d.Reason)
 	}
 	for _, s := range v.Servers {
-		fmt.Fprintf(w, "Server %s (%s): %d ok, %d failed\n", s.Server, orDash(s.Address), s.OK, s.Failed)
+		fmt.Fprintf(w, "Server %s (%s): %d ok, %d failed", s.Server, orDash(s.Address), s.OK, s.Failed)
+		if s.BelowCut > 0 {
+			fmt.Fprintf(w, ", %d below a zone cut (not checked)", s.BelowCut)
+		}
+		fmt.Fprintln(w)
 		if s.ErrorMsg != "" {
 			fmt.Fprintf(w, "  error: %s\n", s.ErrorMsg)
 			continue

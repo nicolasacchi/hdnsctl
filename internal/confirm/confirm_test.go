@@ -41,3 +41,17 @@ func TestAsk(t *testing.T) {
 		})
 	}
 }
+
+// The agent-mode refusal hint used to suggest re-running with --yes without
+// asking the user first.
+func TestAgentHintAsksForApproval(t *testing.T) {
+	var ny *NeedYesError
+	errors.As(Ask("delete zone", "", Options{AgentMode: true}), &ny)
+	if ny == nil || !strings.Contains(ny.Hint(), "to the user") || !strings.Contains(ny.Hint(), "only after they approve") {
+		t.Fatalf("agent hint = %v", ny)
+	}
+	errors.As(Ask("delete zone", "", Options{}), &ny)
+	if strings.Contains(ny.Hint(), "approve") {
+		t.Fatalf("non-agent hint = %q", ny.Hint())
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/miekg/dns"
 	"github.com/spf13/cobra"
 
 	"github.com/nicolasacchi/hdnsctl/internal/hcloud"
@@ -121,6 +122,10 @@ type fileOpts struct {
 	keepApexNS       bool
 	skipUnsupported  bool
 	manageApexNSFlag bool
+	// forAPI rejects, before any request, what the API would refuse (TTL
+	// outside 60..2147483647, names ending with the zone name). verify
+	// leaves it off: other servers may legitimately serve such TTLs.
+	forAPI bool
 }
 
 func readZoneFile(app *App, path, zone string, o fileOpts) (*zonefile.Parsed, error) {
@@ -135,9 +140,19 @@ func readZoneFile(app *App, path, zone string, o fileOpts) (*zonefile.Parsed, er
 		defer f.Close()
 		r = f
 	}
+	if o.forAPI && o.defaultTTL != 0 {
+		if err := zonefile.CheckTTL("--default-ttl", int64(o.defaultTTL)); err != nil {
+			return nil, err
+		}
+	}
 	p, err := zonefile.Parse(r, zone, zonefile.Options{DefaultTTL: o.defaultTTL, KeepSOA: o.keepSOA, KeepApexNS: o.keepApexNS || o.manageApexNSFlag})
 	if err != nil {
 		return nil, err
+	}
+	if o.forAPI {
+		if err := p.CheckAPI(); err != nil {
+			return nil, err
+		}
 	}
 	if len(p.Unsupported) > 0 && !o.skipUnsupported {
 		var names []string
@@ -229,11 +244,15 @@ becomes the zone default TTL unless --ttl is set.
 			ctx := cmd.Context()
 			name := zonefile.NormalizeZone(args[0])
 			req := hcloud.CreateZoneOpts{Name: name, Mode: "primary"}
-			if ttl > 0 {
+			if cmd.Flags().Changed("ttl") {
+				if err := zonefile.CheckTTL("--ttl", int64(ttl)); err != nil {
+					return err
+				}
 				req.TTL = hcloud.Ptr(ttl)
 			}
 			res := createZoneResult{DryRun: app.flags.dryRun}
 			if fromFile != "" {
+				o.forAPI = true
 				p, err := readZoneFile(app, fromFile, name, o)
 				if err != nil {
 					return err
@@ -241,6 +260,9 @@ becomes the zone default TTL unless --ttl is set.
 				reportDropped(app, p)
 				res.Dropped = p.Dropped
 				if req.TTL == nil && p.DirectiveTTL != nil {
+					if err := zonefile.CheckTTL("$TTL (the zone default TTL)", int64(*p.DirectiveTTL)); err != nil {
+						return err
+					}
 					req.TTL = hcloud.Ptr(int(*p.DirectiveTTL))
 				}
 				for _, rs := range p.RRSets {
@@ -359,14 +381,24 @@ type importResult struct {
 	Zonefile string             `json:"zonefile"`
 	Dropped  []zonefile.Dropped `json:"dropped,omitempty"`
 	Injected []string           `json:"injected,omitempty"`
+	ZoneTTL  *ttlChange         `json:"zone_default_ttl_change,omitempty"`
 	Plan     *plan.Plan         `json:"plan"`
 	DryRun   bool               `json:"dry_run,omitempty"`
 	Imported bool               `json:"imported"`
 }
 
+// ttlChange is a change of the zone default TTL.
+type ttlChange struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
 func (r importResult) Table(w io.Writer) error {
 	if err := (planView{Plan: r.Plan}).Table(w); err != nil {
 		return err
+	}
+	if r.ZoneTTL != nil {
+		fmt.Fprintf(w, "Zone default TTL: %d -> %d ($TTL of the file)\n", r.ZoneTTL.From, r.ZoneTTL.To)
 	}
 	for _, i := range r.Injected {
 		fmt.Fprintf(w, "Injected: %s\n", i)
@@ -393,14 +425,26 @@ NS of the file (unless --keep-soa / --keep-apex-ns), injects the zone's
 current Hetzner SOA and assigned NS, re-renders the file with $ORIGIN set
 to the zone, shows the resulting diff and asks for confirmation.
 
+With --keep-apex-ns the file's apex NS must include every assigned Hetzner
+nameserver, and with --keep-soa the file must have a SOA; otherwise the
+command fails before sending anything. The import also fails while any
+RRSet of the zone is change-protected, and a $TTL directive becomes the new
+zone default TTL: both are shown in the preview (--dry-run included).
+
 For incremental, reviewable changes prefer 'hdnsctl apply'.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			name := zonefile.NormalizeZone(args[0])
+			o.forAPI = true
 			p, err := readZoneFile(app, args[1], name, o)
 			if err != nil {
 				return err
+			}
+			if p.DirectiveTTL != nil {
+				if err := zonefile.CheckTTL("$TTL (the new zone default TTL)", int64(*p.DirectiveTTL)); err != nil {
+					return err
+				}
 			}
 			reportDropped(app, p)
 			api, err := app.API(ctx)
@@ -435,7 +479,21 @@ For incremental, reviewable changes prefer 'hdnsctl apply'.`,
 			if err != nil {
 				return err
 			}
+			// Spec: "The import will fail if existing RRSet are `change`
+			// protected" - any of them, changed by the file or not.
+			for _, l := range live {
+				if l.Protection.Change {
+					pl.Blockers = append(pl.Blockers, fmt.Sprintf("%s/%s is change-protected: the API refuses import_zonefile while any RRSet is change-protected (remove the protection, or use 'hdnsctl apply')", l.Name, l.Type))
+				}
+			}
 			res := importResult{Zone: name, Zonefile: content, Dropped: p.Dropped, Injected: injected, Plan: pl, DryRun: app.flags.dryRun}
+			if p.DirectiveTTL != nil && int(*p.DirectiveTTL) != z.TTL {
+				res.ZoneTTL = &ttlChange{From: z.TTL, To: int(*p.DirectiveTTL)}
+			}
+			if err := pl.Blocked(); err != nil {
+				app.Output.PrintFailure(res, nil, err, "fix the problems listed under blockers; nothing was sent")
+				return reported(err)
+			}
 			if app.flags.dryRun {
 				return app.Output.Print(res, nil)
 			}
@@ -461,10 +519,39 @@ For incremental, reviewable changes prefer 'hdnsctl apply'.`,
 }
 
 // withHetznerSOAAndNS returns the file's RRSets with the zone's live SOA and
-// assigned NS added (unless the file's own are kept).
+// assigned NS added (unless the file's own are kept). Kept ones must still
+// satisfy the import rules: a SOA, and every assigned nameserver as apex NS.
 func withHetznerSOAAndNS(p *zonefile.Parsed, z *hcloud.Zone, live []hcloud.RRSet, o fileOpts) ([]zonefile.RRSet, []string, error) {
 	var out []zonefile.RRSet
 	var injected []string
+	if o.keepSOA {
+		found := false
+		for _, rs := range p.RRSets {
+			found = found || (rs.Name == "@" && rs.Type == "SOA")
+		}
+		if !found {
+			return nil, nil, errors.New("--keep-soa: the file has no SOA record, and the import requires one (drop --keep-soa to use the zone's current SOA)")
+		}
+	}
+	if o.keepApexNS {
+		have := map[string]bool{}
+		for _, rs := range p.RRSets {
+			if rs.Name == "@" && rs.Type == "NS" {
+				for _, v := range rs.Values {
+					have[dns.CanonicalName(v)] = true
+				}
+			}
+		}
+		var missing []string
+		for _, a := range z.AuthoritativeNameservers.Assigned {
+			if !have[dns.CanonicalName(a)] {
+				missing = append(missing, dns.Fqdn(strings.ToLower(a)))
+			}
+		}
+		if len(missing) > 0 {
+			return nil, nil, fmt.Errorf("--keep-apex-ns: the file's apex NS lack the assigned Hetzner nameservers %s, which the import requires (add them to the file, or drop --keep-apex-ns to use the assigned ones)", strings.Join(missing, " "))
+		}
+	}
 	if !o.keepSOA {
 		var soa *hcloud.RRSet
 		for i := range live {

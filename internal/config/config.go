@@ -237,6 +237,11 @@ func (l *Loader) Source() (Source, *File, error) {
 	case "token_file":
 		s.Kind = SourceTokenFile
 		s.Path, err = ExpandHome(f.TokenFile)
+		// A relative token_file is relative to the config file, not to the
+		// current directory (which changes between runs).
+		if err == nil && !filepath.IsAbs(s.Path) {
+			s.Path = filepath.Join(filepath.Dir(path), s.Path)
+		}
 	case "token_command":
 		s.Kind = SourceTokenCommand
 		s.Command = f.TokenCommand
@@ -330,6 +335,12 @@ func ReadTokenFile(path string) (string, error) {
 	return tok, nil
 }
 
+// tokenCommandWaitDelay bounds how long RunTokenCommand waits for the
+// command's output pipes after the timeout killed sh: a child that sh left
+// behind (e.g. "helper; echo" or a pipeline) can keep stdout open, and
+// without it Run would block until that child exits.
+const tokenCommandWaitDelay = 2 * time.Second
+
 // RunTokenCommand runs cmd with sh -c and returns its trimmed stdout.
 // stderr is passed through; on failure the error never includes stdout.
 func (l *Loader) RunTokenCommand(ctx context.Context, cmd string) (string, error) {
@@ -340,6 +351,7 @@ func (l *Loader) RunTokenCommand(ctx context.Context, cmd string) (string, error
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, "sh", "-c", cmd)
+	c.WaitDelay = tokenCommandWaitDelay
 	var out bytes.Buffer
 	c.Stdout = &limitedBuffer{buf: &out, max: maxToken + 1}
 	if l.Stderr != nil {
@@ -350,8 +362,14 @@ func (l *Loader) RunTokenCommand(ctx context.Context, cmd string) (string, error
 	if l.Stdin != nil {
 		c.Stdin = l.Stdin
 	}
-	if err := c.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+	err := c.Run()
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
+		// sh exited 0 but a background child still held stdout open; the
+		// output written so far is what sh printed.
+		err = nil
+	}
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("token_command timed out after %s", timeout)
 		}
 		var ee *exec.ExitError

@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nicolasacchi/hdnsctl/internal/hcloud"
+	"github.com/nicolasacchi/hdnsctl/internal/plan"
 	"github.com/nicolasacchi/hdnsctl/internal/zonefile"
 )
 
@@ -21,7 +22,9 @@ Names are relative to the zone with "@" for the apex, as the API wants;
 FQDNs are accepted and normalised (www.example.com. -> www).
 
 Values use zone-file presentation format. Convenience rules:
-  - TXT values without quotes are quoted and split into 255-byte strings;
+  - a TXT value without quotes is one string: it is quoted, and split into
+    255-byte strings only when longer; quoted strings ("a=1" "b=2") are
+    kept as separate strings;
   - for CNAME/NS/PTR/MX/SRV targets, "@" is the zone apex, a target with
     a dot but without a trailing dot is taken as fully qualified
     (mail.example.net -> mail.example.net.), a single label is relative to
@@ -62,11 +65,11 @@ func userValue(typ, v, zone string) (string, error) {
 	}
 	switch typ {
 	case "TXT":
-		data, err := zonefile.ParseTXTValue(v)
+		parts, err := zonefile.ParseTXTStrings(v)
 		if err != nil {
 			return "", err
 		}
-		return zonefile.FormatTXT(data), nil
+		return zonefile.FormatTXTStrings(parts), nil
 	case "CNAME", "NS", "PTR":
 		v = qualify(v)
 	case "MX":
@@ -170,13 +173,27 @@ func newRecordsGetCmd(app *App) *cobra.Command {
 }
 
 type recordChange struct {
-	Zone    string   `json:"zone"`
-	Name    string   `json:"name"`
-	Type    string   `json:"type"`
-	Actions []string `json:"actions"`
-	Values  []string `json:"values,omitempty"`
-	TTL     *int     `json:"ttl,omitempty"`
-	DryRun  bool     `json:"dry_run,omitempty"`
+	Zone      string   `json:"zone"`
+	Name      string   `json:"name"`
+	Type      string   `json:"type"`
+	Actions   []string `json:"actions"`
+	Values    []string `json:"values,omitempty"`
+	OldValues []string `json:"old_values,omitempty"`
+	Removed   []string `json:"removed,omitempty"`
+	TTL       *int     `json:"ttl,omitempty"`
+	DryRun    bool     `json:"dry_run,omitempty"`
+}
+
+// ttlFlag returns the --ttl value when it was given, checked against the
+// API range.
+func ttlFlag(cmd *cobra.Command, ttl int) (*int, error) {
+	if !cmd.Flags().Changed("ttl") {
+		return nil, nil
+	}
+	if err := zonefile.CheckTTL("--ttl", int64(ttl)); err != nil {
+		return nil, err
+	}
+	return hcloud.Ptr(ttl), nil
 }
 
 func newRecordsSetCmd(app *App) *cobra.Command {
@@ -187,7 +204,15 @@ func newRecordsSetCmd(app *App) *cobra.Command {
 		Short: "Make an RRSet hold exactly these values (create, or set_records + change_ttl)",
 		Long: `Create the RRSet if it is missing; otherwise replace its records with
 set_records when they differ (semantically) and change the TTL with
-change_ttl when --ttl differs. Nothing is sent when it already matches.`,
+change_ttl when --ttl differs. Nothing is sent when it already matches.
+
+Replacing records that removes live values is destructive: it needs --yes
+or an interactive y/N, and agent mode never implies --yes. The result (and
+--dry-run) lists the removed values. Adding values or changing only the TTL
+proceeds without confirmation.
+
+An RRSet with more than 50 values is changed with add_records and
+remove_records in batches of 50 (the API limit per action).`,
 		Example: `  hdnsctl records set example.com www A --value 192.0.2.10 --ttl 300
   hdnsctl records set example.com @ MX --value "10 mx1.example.net" --value "20 mx2.example.net"
   hdnsctl records set example.com @ TXT --value "v=spf1 -all"`,
@@ -202,9 +227,9 @@ change_ttl when --ttl differs. Nothing is sent when it already matches.`,
 			if err != nil {
 				return err
 			}
-			var ttlp *int
-			if cmd.Flags().Changed("ttl") {
-				ttlp = hcloud.Ptr(ttl)
+			ttlp, err := ttlFlag(cmd, ttl)
+			if err != nil {
+				return err
 			}
 			api, err := app.API(ctx)
 			if err != nil {
@@ -227,21 +252,42 @@ change_ttl when --ttl differs. Nothing is sent when it already matches.`,
 			case err != nil:
 				return err
 			default:
-				want, _ := zonefile.CanonicalSet(typ, vals, zone)
-				var curVals []string
-				for _, r := range cur.Records {
-					curVals = append(curVals, r.Value)
+				wantKeys := map[string]bool{}
+				for _, v := range vals {
+					k, _ := zonefile.CanonicalValue(typ, v, zone)
+					wantKeys[k] = true
 				}
-				have, herr := zonefile.CanonicalSet(typ, curVals, zone)
-				if herr != nil || !zonefile.EqualSets(want, have) {
+				haveKeys := map[string]bool{}
+				for _, r := range cur.Records {
+					res.OldValues = append(res.OldValues, r.Value)
+					k, err := zonefile.CanonicalValue(typ, r.Value, zone)
+					if err != nil || !wantKeys[k] {
+						res.Removed = append(res.Removed, r.Value) // unparseable live values count as different
+						continue
+					}
+					haveKeys[k] = true
+				}
+				var added []string
+				for _, v := range vals {
+					if k, _ := zonefile.CanonicalValue(typ, v, zone); !haveKeys[k] {
+						added = append(added, v)
+					}
+				}
+				if len(res.Removed) > 0 || len(added) > 0 {
 					res.Actions = append(res.Actions, "set_records")
+					if len(vals) > hcloud.MaxRecordsPerAction {
+						res.Actions[len(res.Actions)-1] = "add_records + remove_records (more than 50 values)"
+					}
 					if !app.flags.dryRun {
-						act, err := api.SetRRSetRecords(ctx, zone, name, typ, toRecords(vals))
-						if err != nil {
-							return err
+						if len(res.Removed) > 0 {
+							if err := app.confirm("replace the records of "+name+"/"+typ+" in "+zone,
+								fmt.Sprintf("Replace %s/%s in %s, removing %d value(s): %s?", name, typ, zone, len(res.Removed), strings.Join(res.Removed, " | "))); err != nil {
+								return err
+							}
 						}
-						if err := app.wait(ctx, api, act, "set records of "+name+"/"+typ); err != nil {
-							return err
+						app.Output.Info("Replacing the records of %s/%s...", name, typ)
+						if _, err := plan.ReplaceRecords(ctx, api, zone, name, typ, vals, added, res.Removed, cur.TTL); err != nil {
+							return fmt.Errorf("set records of %s/%s: %w", name, typ, err)
 						}
 					}
 				}
@@ -286,9 +332,9 @@ func newRecordsAddCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var ttlp *int
-			if cmd.Flags().Changed("ttl") {
-				ttlp = hcloud.Ptr(ttl)
+			ttlp, err := ttlFlag(cmd, ttl)
+			if err != nil {
+				return err
 			}
 			res := recordChange{Zone: zone, Name: name, Type: typ, Values: vals, TTL: ttlp, Actions: []string{"add_records"}, DryRun: app.flags.dryRun}
 			if app.flags.dryRun {
@@ -298,18 +344,20 @@ func newRecordsAddCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			act, err := api.AddRRSetRecords(ctx, zone, name, typ, ttlp, toRecords(vals))
-			if err != nil {
-				return err
-			}
-			if err := app.wait(ctx, api, act, "add records to "+name+"/"+typ); err != nil {
-				return err
+			for _, b := range plan.Batches(vals, hcloud.MaxRecordsPerAction) {
+				act, err := api.AddRRSetRecords(ctx, zone, name, typ, ttlp, toRecords(b))
+				if err != nil {
+					return err
+				}
+				if err := app.wait(ctx, api, act, "add records to "+name+"/"+typ); err != nil {
+					return err
+				}
 			}
 			return app.Output.Print(res, nil)
 		},
 	}
 	c.Flags().StringArrayVar(&values, "value", nil, "Record value (repeatable)")
-	c.Flags().IntVar(&ttl, "ttl", 0, "TTL; must equal the existing TTL if the RRSet has one")
+	c.Flags().IntVar(&ttl, "ttl", 0, "TTL (60..2147483647); must equal the existing TTL if the RRSet has one")
 	return c
 }
 
@@ -367,12 +415,14 @@ RRSet when no record is left.`,
 			if err := app.confirm("remove records from "+name+"/"+typ, fmt.Sprintf("Remove %d record(s) from %s/%s in %s?", len(send), name, typ, zone)); err != nil {
 				return err
 			}
-			act, err := api.RemoveRRSetRecords(ctx, zone, name, typ, toRecords(send))
-			if err != nil {
-				return err
-			}
-			if err := app.wait(ctx, api, act, "remove records from "+name+"/"+typ); err != nil {
-				return err
+			for _, b := range plan.Batches(send, hcloud.MaxRecordsPerAction) {
+				act, err := api.RemoveRRSetRecords(ctx, zone, name, typ, toRecords(b))
+				if err != nil {
+					return err
+				}
+				if err := app.wait(ctx, api, act, "remove records from "+name+"/"+typ); err != nil {
+					return err
+				}
 			}
 			return app.Output.Print(res, nil)
 		},

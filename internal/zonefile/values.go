@@ -21,34 +21,57 @@ const MaxTXTChunk = 255
 // many quoted strings of 255 characters", and hcloud-go's
 // zoneutil.FormatTXTRecord "splits a long string in chunks of 255
 // characters, and quotes each of the chunks". This mirrors that.
-func FormatTXT(data []byte) string {
-	if len(data) == 0 {
+func FormatTXT(data []byte) string { return FormatTXTStrings([][]byte{data}) }
+
+// FormatTXTStrings renders TXT character-strings as quoted strings, keeping
+// the boundaries between them (they matter for e.g. DNS-SD key=value
+// pairs, RFC 6763 6.3). Only a string longer than 255 octets is split, into
+// 255-octet chunks.
+func FormatTXTStrings(parts [][]byte) string {
+	if len(parts) == 0 {
 		return `""`
 	}
 	var b strings.Builder
+	first := true
+	for _, data := range parts {
+		for _, chunk := range chunk255(data) {
+			if !first {
+				b.WriteByte(' ')
+			}
+			first = false
+			b.WriteByte('"')
+			for _, c := range chunk {
+				switch {
+				case c == '"' || c == '\\':
+					b.WriteByte('\\')
+					b.WriteByte(c)
+				case c < ' ' || c > '~':
+					fmt.Fprintf(&b, "\\%03d", c)
+				default:
+					b.WriteByte(c)
+				}
+			}
+			b.WriteByte('"')
+		}
+	}
+	return b.String()
+}
+
+// chunk255 splits data into chunks of at most 255 octets (one empty chunk
+// for empty data).
+func chunk255(data []byte) [][]byte {
+	if len(data) == 0 {
+		return [][]byte{{}}
+	}
+	var out [][]byte
 	for i := 0; i < len(data); i += MaxTXTChunk {
 		end := i + MaxTXTChunk
 		if end > len(data) {
 			end = len(data)
 		}
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteByte('"')
-		for _, c := range data[i:end] {
-			switch {
-			case c == '"' || c == '\\':
-				b.WriteByte('\\')
-				b.WriteByte(c)
-			case c < ' ' || c > '~':
-				fmt.Fprintf(&b, "\\%03d", c)
-			default:
-				b.WriteByte(c)
-			}
-		}
-		b.WriteByte('"')
+		out = append(out, data[i:end])
 	}
-	return b.String()
+	return out
 }
 
 // decodeEscaped decodes RFC 1035 presentation escapes (\X and \DDD), the
@@ -84,14 +107,32 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 // taken verbatim as a single string (the hcloud CLI quotes such values for
 // the user, so the API may hold either form).
 func ParseTXTValue(v string) ([]byte, error) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return []byte{}, nil
-	}
-	if v[0] != '"' {
-		return decodeEscaped(v), nil
+	parts, err := ParseTXTStrings(v)
+	if err != nil {
+		return nil, err
 	}
 	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	if out == nil {
+		out = []byte{}
+	}
+	return out, nil
+}
+
+// ParseTXTStrings returns the character-strings of a TXT value in
+// presentation format: `"a=1" "b=2"` -> [a=1 b=2]. An unquoted value is one
+// string, taken verbatim (spaces included).
+func ParseTXTStrings(v string) ([][]byte, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return [][]byte{{}}, nil
+	}
+	if v[0] != '"' {
+		return [][]byte{decodeEscaped(v)}, nil
+	}
+	var out [][]byte
 	i := 0
 	for i < len(v) {
 		for i < len(v) && (v[i] == ' ' || v[i] == '\t') {
@@ -112,7 +153,7 @@ func ParseTXTValue(v string) ([]byte, error) {
 			if j > len(v) {
 				j = len(v)
 			}
-			out = append(out, decodeEscaped(v[i:j])...)
+			out = append(out, decodeEscaped(v[i:j]))
 			i = j
 			continue
 		}
@@ -126,10 +167,37 @@ func ParseTXTValue(v string) ([]byte, error) {
 		if j >= len(v) {
 			return nil, fmt.Errorf("unterminated quoted string in TXT value %q", v)
 		}
-		out = append(out, decodeEscaped(v[i+1:j])...)
+		out = append(out, decodeEscaped(v[i+1:j]))
 		i = j + 1
 	}
 	return out, nil
+}
+
+// TXTLayout returns a key of the character-string layout of a TXT value
+// (strings longer than 255 octets count as split in 255-octet chunks).
+// Two values with equal concatenated data but different layouts are equal
+// for plan/verify; the layout is only used to report the difference.
+func TXTLayout(v string) (string, error) {
+	parts, err := ParseTXTStrings(v)
+	if err != nil {
+		return "", err
+	}
+	var chunks []string
+	for _, p := range parts {
+		for _, c := range chunk255(p) {
+			chunks = append(chunks, string(c))
+		}
+	}
+	return strings.Join(chunks, "\x00"), nil
+}
+
+// txtParts decodes the character-strings of a parsed TXT/SPF RR.
+func txtParts(parts []string) [][]byte {
+	out := make([][]byte, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, decodeEscaped(p))
+	}
+	return out
 }
 
 // txtData returns the concatenated character-strings of a parsed TXT/SPF RR.
@@ -148,15 +216,16 @@ func rdata(rr dns.RR) string {
 }
 
 // APIValue renders rr as an API record value. Domain names are absolute
-// with a trailing dot (spec example: `10 smtp.example.com.`); TXT data is
-// re-chunked into 255-octet quoted strings so the original quoting/splitting
-// of the source file does not matter.
+// with a trailing dot (spec example: `10 smtp.example.com.`); TXT
+// character-strings are quoted as in the source, a string longer than 255
+// octets is split into 255-octet chunks. Strings are never merged: their
+// boundaries can carry meaning (DNS-SD, RFC 6763 6.3).
 func APIValue(rr dns.RR) string {
 	switch t := rr.(type) {
 	case *dns.TXT:
-		return FormatTXT(txtData(t.Txt))
+		return FormatTXTStrings(txtParts(t.Txt))
 	case *dns.SPF:
-		return FormatTXT(txtData(t.Txt))
+		return FormatTXTStrings(txtParts(t.Txt))
 	}
 	return rdata(rr)
 }
@@ -214,12 +283,16 @@ func ParseValue(typ, value, origin string) (dns.RR, error) {
 	origin = dns.Fqdn(strings.ToLower(origin))
 	typ = strings.ToUpper(typ)
 	if typ == "TXT" || typ == "SPF" {
-		data, err := ParseTXTValue(value)
+		parts, err := ParseTXTStrings(value)
 		if err != nil {
 			return nil, err
 		}
+		var txt []string
+		for _, p := range parts {
+			txt = append(txt, splitTXT(p)...)
+		}
 		return &dns.TXT{Hdr: dns.RR_Header{Name: origin, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 3600},
-			Txt: splitTXT(data)}, nil
+			Txt: txt}, nil
 	}
 	if _, ok := dns.StringToType[typ]; !ok {
 		return nil, fmt.Errorf("unknown record type %q", typ)
@@ -266,7 +339,7 @@ func CanonicalValue(typ, value, origin string) (string, error) {
 }
 
 // NormalizeValue parses a value and re-renders it in the API format
-// (absolute names, TXT re-chunked and quoted).
+// (absolute names, TXT strings quoted, long strings split at 255 octets).
 func NormalizeValue(typ, value, origin string) (string, error) {
 	rr, err := ParseValue(typ, value, origin)
 	if err != nil {

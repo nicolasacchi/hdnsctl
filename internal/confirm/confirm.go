@@ -21,14 +21,19 @@ var ErrAborted = errors.New("aborted by user")
 type NeedYesError struct {
 	Action string
 	Reason string
+	Agent  bool // refused because of agent mode
 }
 
 func (e *NeedYesError) Error() string {
 	return fmt.Sprintf("refusing to %s without --yes (%s)", e.Action, e.Reason)
 }
 
-// Hint is the suggestion shown with NeedYesError.
+// Hint is the suggestion shown with NeedYesError. In agent mode it tells
+// the agent to get the user's approval instead of adding --yes itself.
 func (e *NeedYesError) Hint() string {
+	if e.Agent {
+		return "show the --dry-run (or 'hdnsctl plan') output to the user and re-run with --yes only after they approve"
+	}
 	return "review the operation (e.g. with --dry-run or 'hdnsctl plan'), then re-run with --yes"
 }
 
@@ -47,7 +52,7 @@ func Ask(action, prompt string, o Options) error {
 		return nil
 	}
 	if o.AgentMode {
-		return &NeedYesError{Action: action, Reason: "agent mode never implies --yes"}
+		return &NeedYesError{Action: action, Reason: "agent mode never implies --yes", Agent: true}
 	}
 	if !o.Interactive || o.In == nil {
 		return &NeedYesError{Action: action, Reason: "no interactive terminal to confirm"}

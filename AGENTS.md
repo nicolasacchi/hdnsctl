@@ -23,9 +23,10 @@ plan (`hdnsctl plan`, or the command with `--dry-run`) to the user and get
 their approval first.
 
 Destructive: `zones delete`, `zones import`, `records remove`,
-`records delete`, `apply` with `--prune`, deletions or removed record values.
-Non-destructive `apply` (only creates, added values, TTL changes) runs without
-`--yes`.
+`records delete`, `records set` when it removes live values, `apply` with
+`--prune`, deletions or removed record values. Non-destructive `apply` and
+`records set` (only creates, added values, TTL changes) run without `--yes`.
+Usage errors and internal errors are enveloped too.
 
 ## Authentication
 
@@ -40,13 +41,11 @@ hdnsctl auth login --token-file ~/.config/hdnsctl/token     # file must be chmod
 hdnsctl auth login --token-command '<command printing the token>'
 ```
 
-Never print, echo or log the token yourself. Password-manager example for
-`token_command` (any command printing the token works, e.g. `pass show ...`,
-`op read ...`, `secret-tool lookup ...`):
-
-```yaml
-token_command: PROTON_PASS_AGENT_REASON="hdnsctl DNS API" pass-cli item view --vault-name "<vault>" --item-title "<item>" --field password
-```
+Never print, echo or log the token yourself. Prefer the token file the user
+set up; do not configure a password manager on your own. `token_command`
+accepts any command that prints the token (e.g. `pass show ...`,
+`op read ...`, `secret-tool lookup ...`). `auth status` exits 1 when the
+configured token file cannot be used.
 
 `plan --empty`, `verify --server`, `verify --authoritative`, `delegation` and
 `capture` need no token.
@@ -89,17 +88,27 @@ hdnsctl capture <domain> --server <ns> [--names a,b] [--names-file f] [--only-na
 - Deletions of live RRSets absent from the file happen only with `--prune`
   (otherwise `action: "skip-delete"` in the plan).
 - Comparison is semantic (case, order, TXT quoting/splitting, trailing dots do
-  not matter). Live `ttl: null` = zone default TTL.
+  not matter). Live `ttl: null` = zone default TTL. TXT strings are sent as
+  written in the file.
+- TTLs outside 60..2147483647 and names ending with the zone name fail
+  `plan`/`apply`/`zones create`/`zones import` before any request.
+- `data.blockers` in a plan (e.g. a CNAME created next to a kept RRSet) make
+  `plan` exit 1 and `apply` refuse; nothing is sent.
+- RRSets with more than 50 values are changed in batches of 50.
 - `zones create --from-file` / `zones import` drop the file's SOA and apex NS
-  and report it in `data.dropped`; import injects Hetzner's SOA and assigned NS.
+  and report it in `data.dropped`; import injects Hetzner's SOA and assigned NS,
+  fails early while any RRSet is change-protected, and reports a `$TTL` zone
+  TTL change in `data.zone_default_ttl_change`.
+- `verify` reports records below an in-zone delegation as `below-zone-cut`
+  (not a failure); `delegation --expect-hetzner` also fails on lame Hetzner NS.
 - `capture` cannot enumerate a zone; tell the user to compare its output with
   the provider's control panel.
 - Hetzner deletes zones not delegated to Hetzner for more than 28 days.
 
 ## Exit codes
 
-`0` ok; `1` error, mismatch (verify), not delegated (`--expect-hetzner`), or
-refused (missing `--yes`); `2` `plan --detailed-exitcode` with changes; `3`
+`0` ok; `1` error, mismatch (verify), not delegated or lame (`--expect-hetzner`),
+plan blockers, or refused (missing `--yes`); `2` `plan --detailed-exitcode` with changes; `3`
 internal error.
 
 ## Typical migration

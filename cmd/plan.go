@@ -31,6 +31,7 @@ func addPlanFlags(c *cobra.Command, f *planFlags) {
 // computePlan reads the file and the live zone with a read-only client.
 func computePlan(ctx context.Context, app *App, zone string, f *planFlags) (*plan.Plan, error) {
 	f.fileOpts.manageApexNSFlag = f.manageApexNS
+	f.fileOpts.forAPI = true
 	desired, err := readZoneFile(app, f.file, zone, f.fileOpts)
 	if err != nil {
 		return nil, err
@@ -68,7 +69,17 @@ too unless --manage-apex-ns.
 
 TTL of records without one: the $TTL directive, else the TTL of the
 previous record, else --default-ttl (3600). Every created RRSet gets an
-explicit TTL.`
+explicit TTL.
+
+Checked before any request (the command fails, nothing is sent): TTLs
+outside 60..2147483647 and names ending with the zone name (a missing
+trailing dot), which the API rejects; and creates that would put a CNAME
+next to other data at the same name, including live RRSets kept because
+--prune is off (listed as blockers).
+
+TXT keeps the character-strings of the file as written (only strings over
+255 bytes are split); a live value with the same data split differently is
+reported as a warning, not as a change.`
 
 func newPlanCmd(app *App) *cobra.Command {
 	f := &planFlags{}
@@ -93,6 +104,10 @@ needed), i.e. what 'zones create --from-file' would create.
 			if err != nil {
 				return err
 			}
+			if err := p.Blocked(); err != nil {
+				app.Output.PrintFailure(planView{Plan: p}, nil, err, blockerHint)
+				return reported(err)
+			}
 			if err := app.Output.Print(planView{Plan: p}, nil); err != nil {
 				return err
 			}
@@ -107,6 +122,8 @@ needed), i.e. what 'zones create --from-file' would create.
 	c.Flags().BoolVar(&f.detailedExit, "detailed-exitcode", false, "Exit 2 when there are changes (0 = none)")
 	return c
 }
+
+const blockerHint = "fix the problems listed under blockers in the file (or use --prune); nothing was sent"
 
 // destructive reports whether applying p can remove data: deletions, or
 // updates that drop record values.
@@ -150,6 +167,10 @@ values, TTL changes) proceed.
 			p, err := computePlan(ctx, app, zone, f)
 			if err != nil {
 				return err
+			}
+			if err := p.Blocked(); err != nil {
+				app.Output.PrintFailure(planView{Plan: p, DryRun: app.flags.dryRun}, nil, err, blockerHint)
+				return reported(err)
 			}
 			if app.flags.dryRun {
 				return app.Output.Print(planView{Plan: p, DryRun: true}, nil)

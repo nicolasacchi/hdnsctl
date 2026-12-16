@@ -9,7 +9,8 @@ moving zones to Hetzner safely:
 - **verify** that a DNS server (Hetzner's, the delegated ones, or any other)
   serves exactly the intended records, before and after the nameserver switch;
 - **delegation**: ask the parent zone where a domain is delegated and whether
-  every nameserver answers authoritatively;
+  every nameserver answers authoritatively (`--expect-hetzner` fails on a lame
+  delegation too);
 - **capture**: best-effort snapshot of zones at providers with no API and no AXFR;
 - full **zones** and **records** management.
 
@@ -21,8 +22,8 @@ never send a mutating request, and agent mode never implies `--yes`.
 
 ```bash
 go install github.com/nicolasacchi/hdnsctl@latest
-# or
-brew install nicolasacchi/tap/hdnsctl
+# or (Homebrew cask)
+brew install --cask nicolasacchi/tap/hdnsctl
 # or build from source
 git clone https://github.com/nicolasacchi/hdnsctl && cd hdnsctl && make build
 ```
@@ -49,17 +50,25 @@ The token never appears in output, errors, logs, `--debug` traces (the
 `Authorization` header is redacted) or panic messages. `auth status` shows
 only the *source*, never the token, not even a few characters.
 
+The API endpoint can be overridden with `HCLOUD_ENDPOINT` (shared with the
+`hcloud` CLI) or `endpoint:` in the config; hdnsctl then prints a warning, and
+refuses to send the token over plain `http` except to a loopback host (set
+`HDNSCTL_ALLOW_INSECURE_ENDPOINT=1` to override).
+
 ### Token file (recommended)
 
 ```bash
-mkdir -p ~/.config/hdnsctl
+install -m 700 -d ~/.config/hdnsctl
 install -m 600 /dev/null ~/.config/hdnsctl/token
 $EDITOR ~/.config/hdnsctl/token          # paste the token
 hdnsctl auth login --token-file ~/.config/hdnsctl/token
 ```
 
 Like ssh with private keys, hdnsctl refuses a token file that group or others
-can access (`chmod 600` or `400` it).
+can access (`chmod 600` or `400` it). `auth login` stores a relative
+`--token-file` as an absolute path; a relative `token_file` written by hand in
+`config.yaml` is relative to the config file's directory. `auth status` exits 1
+when the configured token file cannot be used.
 
 ### Password managers (`token_command`)
 
@@ -73,11 +82,7 @@ hdnsctl auth login --token-command 'op read op://<vault>/<item>/password'
 hdnsctl auth login --token-command 'secret-tool lookup service hetzner-dns'
 ```
 
-Proton Pass CLI example (`config.yaml`):
-
-```yaml
-token_command: PROTON_PASS_AGENT_REASON="hdnsctl DNS API" pass-cli item view --vault-name "<vault>" --item-title "<item>" --field password
-```
+The command runs with a 2-minute timeout.
 
 ### Auth commands
 
@@ -140,7 +145,11 @@ RRSet and requires a SOA and the assigned Hetzner NS in the file. Both drop the
 file's SOA and apex NS (which would point the zone at the previous provider)
 unless `--keep-soa` / `--keep-apex-ns` are given, and print what was dropped;
 `import` injects the zone's current Hetzner SOA and assigned NS and shows the
-resulting diff before asking.
+resulting diff before asking. With `--keep-apex-ns` the file must list every
+assigned Hetzner nameserver, with `--keep-soa` it must have a SOA; the import
+preview (dry run included) also fails when any RRSet of the zone is
+change-protected (the API refuses the import then) and shows the zone default
+TTL change caused by a `$TTL` directive.
 
 ### Records
 
@@ -149,7 +158,7 @@ Names are relative with `@` for the apex (FQDNs are accepted and normalised).
 ```bash
 hdnsctl records list <zone> [--type MX] [--name www]
 hdnsctl records get <zone> <name> <type>
-hdnsctl records set <zone> <name> <type> --value V [--value V2] [--ttl N]
+hdnsctl records set <zone> <name> <type> --value V [--value V2] [--ttl N]   # confirmation if it removes values
 hdnsctl records add <zone> <name> <type> --value V [--ttl N]
 hdnsctl records remove <zone> <name> <type> --value V      # confirmation required
 hdnsctl records delete <zone> <name> <type>                # confirmation required
@@ -157,10 +166,16 @@ hdnsctl records delete <zone> <name> <type>                # confirmation requir
 
 `records set` creates the RRSet if missing, otherwise calls `set_records` when
 the values differ and `change_ttl` when `--ttl` differs; nothing is sent when it
-already matches. Value conveniences: TXT without quotes is quoted and split into
-255-byte strings; for CNAME/NS/PTR/MX/SRV targets, `@` is the apex, a name with a
-dot but no trailing dot is fully qualified (`mail.example.net`), a single label
-is relative to the zone (`mail` → `mail.example.com.`).
+already matches. When it would remove live values it asks for confirmation
+(`--yes`), and its result lists `old_values` and `removed` (`--dry-run` too).
+The API accepts at most 50 records per `set_records`/`add_records`/
+`remove_records`; larger RRSets are changed in batches of 50. `--ttl` must be
+within 60..2147483647. Value conveniences: TXT without quotes is one string
+(quoted, split into 255-byte strings only when longer), quoted strings
+(`"a=1" "b=2"`) stay separate; for CNAME/NS/PTR/MX/SRV targets, `@` is the
+apex, a name with a dot but no trailing dot is fully qualified
+(`mail.example.net`), a single label is relative to the zone (`mail` →
+`mail.example.com.`).
 
 ```bash
 hdnsctl records set example.com www A --value 192.0.2.10 --value 192.0.2.11 --ttl 300
@@ -183,13 +198,23 @@ hdnsctl apply <zone> -f desired.zone [--prune] [--dry-run] [--yes]
   TXT by concatenated strings, CNAME/MX/NS/SRV targets as lower-case FQDNs,
   MX by (preference, target). A live RRSet with `ttl: null` is compared with the
   zone default TTL.
+- TXT character-strings are sent as written in the file (only a string longer
+  than 255 bytes is split); a live value with the same data split differently
+  is a warning, not a change. An SPF policy split without a space at a
+  boundary (unquoted `v=spf1 -all` reads as `v=spf1-all`) is a warning.
+- Checked before any request (nothing is sent on failure): TTLs outside
+  60..2147483647 (record TTLs, `--default-ttl`, `$TTL` as zone TTL) and names
+  that end with the zone name (a missing trailing dot). Creates that would put
+  a CNAME next to other data at a name, including live RRSets kept without
+  `--prune`, are listed as `blockers`: `plan` exits 1 and `apply` refuses.
 - TTL of a record without one: `$TTL`, else the previous record's TTL (RFC 1035),
   else `--default-ttl` (3600). Every created RRSet gets an explicit TTL. If the
   records of one RRSet have different TTLs, the lowest wins (with a warning).
 - Record types Hetzner does not support (e.g. SPF, NAPTR) make plan/apply fail
   unless `--skip-unsupported`.
-- `apply` runs deletes, then updates (`set_records`, `change_ttl`), then creates,
-  waits for every action (polling with backoff, `--wait-timeout`) and stops at the
+- `apply` runs deletes, then updates (`set_records`, `change_ttl`; batches of
+  `add_records`/`remove_records` for RRSets over 50 values), then creates, waits
+  for every action (polling with backoff, `--wait-timeout`) and stops at the
   first failure.
 - `plan` uses a read-only client; `apply --dry-run` too. Neither can send a
   mutating request (enforced by tests).
@@ -206,7 +231,10 @@ hdnsctl verify <zone> -f desired.zone --server ns1.example.net --server 192.0.2.
 Queries every RRSet of the file at every server with RD=0 (UDP, TCP on
 truncation), compares with the plan rules plus the TTL (`--ignore-ttl`), and
 reports per server and per RRSet. Exit code 1 on any mismatch, missing RRSet,
-answer without the AA bit, or error.
+answer without the AA bit, or error. In-zone delegations are understood: the
+NS RRSet of a delegated subdomain is checked against the referral and its glue
+against the additional section; other records below the cut are reported as
+`below-zone-cut` (not a failure).
 
 ### delegation
 
@@ -217,7 +245,9 @@ hdnsctl delegation example.com [--expect-hetzner] [--resolver 192.0.2.1]
 Finds the parent zone's servers with a recursive resolver, asks one of them
 non-recursively for the delegation, and checks each delegated nameserver for an
 authoritative SOA. `--expect-hetzner` exits 1 unless every delegated
-nameserver is a Hetzner one (`*.ns.hetzner.com`, `*.ns.hetzner.de`).
+nameserver is a Hetzner one (`*.ns.hetzner.com`, `*.ns.hetzner.de`) and all of
+them answer authoritatively (a lame delegation, e.g. a zone that does not exist
+at Hetzner, is an outage).
 
 ### capture
 
@@ -237,8 +267,9 @@ wildcards.
 ## Safety
 
 - Destructive operations need `--yes` or an interactive `y/N`: `zones delete`,
-  `zones import`, `records remove`, `records delete`, and `apply` with deletions,
-  removed record values or `--prune`.
+  `zones import`, `records remove`, `records delete`, `records set` when it
+  removes live values, and `apply` with deletions, removed record values or
+  `--prune`.
 - **Agent mode never implies `--yes`**: without it, destructive operations are
   refused with a hint. Non-interactive runs (no terminal) behave the same.
 - `apply` without `--yes` in a terminal shows the plan and asks.
@@ -250,7 +281,8 @@ wildcards.
 by `--agent` or when one of these is set to `1`/`true`: `CLAUDECODE`,
 `CLAUDE_CODE`, `CURSOR_AGENT`, `CURSOR`, `CODEX`, `OPENAI_CODEX`, `AIDER`,
 `GITHUB_COPILOT`, `COPILOT_AGENT`, `CONTINUE_AGENT`, `AMAZON_Q`,
-`FORCE_AGENT_MODE`, `HDNSCTL_AGENT_MODE`. Output is then one JSON envelope:
+`FORCE_AGENT_MODE`, `HDNSCTL_AGENT_MODE`. Output is then one JSON envelope
+(usage errors and internal errors included):
 
 ```json
 {"success": true, "data": {}, "hint": "next step", "command": "hdnsctl zones list"}
@@ -275,11 +307,14 @@ Exit codes: `0` success, `1` error / mismatch / refused, `2` `plan
 | `--no-color` | no colors |
 
 Environment: `HCLOUD_TOKEN`, `HDNSCTL_TOKEN_FILE`, `HCLOUD_ENDPOINT` (API base
-URL), `HDNSCTL_CONFIG_DIR`, `HDNSCTL_OUTPUT`, `HDNSCTL_AGENT_MODE`.
+URL), `HDNSCTL_ALLOW_INSECURE_ENDPOINT`, `HDNSCTL_CONFIG_DIR`, `HDNSCTL_OUTPUT`,
+`HDNSCTL_AGENT_MODE`.
 
 ## API behaviour
 
 - Lists fetch every page with `per_page=50` (the API maximum).
+- Record actions carry at most 50 records (`maxItems`); larger changes are
+  split into batches.
 - Mutations return an action; hdnsctl polls `GET /zones/actions/{id}` with
   backoff until `success` or `error` (error details are reported) or the timeout.
 - HTTP 429: idempotent GETs are retried after the `RateLimit-Reset` time,
