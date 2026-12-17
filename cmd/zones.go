@@ -110,7 +110,7 @@ func newZonesNameserversCmd(app *App) *cobra.Command {
 			an := z.AuthoritativeNameservers
 			v := nameserversView{Zone: z.Name, Assigned: an.Assigned, Delegated: an.Delegated,
 				DelegationStatus: an.DelegationStatus, DelegationLastCheck: an.DelegationLastCheck}
-			return app.Output.PrintWithHint(v, nil, "set the assigned nameservers at the registrar, then run 'hdnsctl delegation "+z.Name+" --expect-hetzner'")
+			return app.Output.PrintWithHint(v, nil, "first check that 'hdnsctl delegation "+z.Name+"' shows no DS at the parent (Hetzner DNS does not sign zones), set the assigned nameservers at the registrar, then run 'hdnsctl delegation "+z.Name+" --expect-hetzner'")
 		},
 	}
 }
@@ -211,6 +211,7 @@ func (r createZoneResult) Table(w io.Writer) error {
 	for _, n := range r.Nameserver {
 		fmt.Fprintf(w, "  %s\n", strings.TrimSuffix(n, "."))
 	}
+	fmt.Fprintf(w, "\nBefore switching, run 'hdnsctl delegation %s' and check 'DS at parent: none':\nHetzner DNS does not sign zones, and a DS left at the registry makes validating\nresolvers answer SERVFAIL for the domain.\n", r.Zone.Name)
 	return nil
 }
 
@@ -293,7 +294,7 @@ becomes the zone default TTL unless --ttl is set.
 			}
 			res.Zone = z
 			res.Nameserver = z.AuthoritativeNameservers.Assigned
-			return app.Output.PrintWithHint(res, nil, "set the assigned nameservers at the registrar after 'hdnsctl verify "+name+" -f <file> --hetzner' passes")
+			return app.Output.PrintWithHint(res, nil, "set the assigned nameservers at the registrar after 'hdnsctl verify "+name+" -f <file> --hetzner' passes and 'hdnsctl delegation "+name+"' shows no DS at the parent (Hetzner DNS does not sign zones)")
 		},
 	}
 	c.Flags().IntVar(&ttl, "ttl", 0, "Default TTL of the zone (60..2147483647; default: $TTL of the file, else 3600)")

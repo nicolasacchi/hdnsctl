@@ -100,14 +100,21 @@ hdnsctl capture <domain> --server <ns> [--names a,b] [--names-file f] [--only-na
   fails early while any RRSet is change-protected, and reports a `$TTL` zone
   TTL change in `data.zone_default_ttl_change`.
 - `verify` reports records below an in-zone delegation as `below-zone-cut`
-  (not a failure); `delegation --expect-hetzner` also fails on lame Hetzner NS.
+  (not a failure); `delegation --expect-hetzner` also fails on lame Hetzner NS
+  and on a DS at the parent.
+- Hetzner DNS does not sign zones. **Before telling the user to switch the
+  nameservers, run `hdnsctl delegation <domain>`**: `data.ds_status` must be
+  `absent`. With `present` the switch makes validating resolvers SERVFAIL the
+  whole domain: the user must disable DNSSEC at the registrar first and wait
+  `data.ds_ttl` seconds after `ds_status` turns `absent`. `unknown` means the
+  DS could not be read: check it by hand before the switch.
 - `capture` cannot enumerate a zone; tell the user to compare its output with
   the provider's control panel.
 - Hetzner deletes zones not delegated to Hetzner for more than 28 days.
 
 ## Exit codes
 
-`0` ok; `1` error, mismatch (verify), not delegated or lame (`--expect-hetzner`),
+`0` ok; `1` error, mismatch (verify), not delegated, lame or DS at the parent (`--expect-hetzner`),
 plan blockers, or refused (missing `--yes`); `2` `plan --detailed-exitcode` with changes; `3`
 internal error.
 
@@ -117,6 +124,7 @@ internal error.
 hdnsctl plan example.com -f example.com.zone --empty
 hdnsctl zones create example.com --from-file example.com.zone
 hdnsctl verify example.com -f example.com.zone --hetzner
+hdnsctl delegation example.com                   # ds_status must be "absent" before the switch
 hdnsctl zones nameservers example.com            # user switches NS at the registrar
 hdnsctl delegation example.com --expect-hetzner
 hdnsctl verify example.com -f example.com.zone --authoritative

@@ -20,6 +20,21 @@ type DelegatedNS struct {
 	Error         string   `json:"error,omitempty" yaml:"error,omitempty"`
 }
 
+// DS is one DS record the parent zone publishes for a domain.
+type DS struct {
+	KeyTag     uint16 `json:"key_tag" yaml:"key_tag"`
+	Algorithm  uint8  `json:"algorithm" yaml:"algorithm"`
+	DigestType uint8  `json:"digest_type" yaml:"digest_type"`
+	Digest     string `json:"digest" yaml:"digest"`
+}
+
+// DS status of a delegation.
+const (
+	DSPresent = "present" // the parent publishes a DS: the delegation is DNSSEC-signed
+	DSAbsent  = "absent"  // the parent publishes no DS
+	DSUnknown = "unknown" // the DS query failed
+)
+
 // Delegation is what the parent zone says about a domain.
 type Delegation struct {
 	Domain           string        `json:"domain" yaml:"domain"`
@@ -30,6 +45,14 @@ type Delegation struct {
 	Nameservers      []DelegatedNS `json:"nameservers" yaml:"nameservers"`
 	Hetzner          bool          `json:"delegated_to_hetzner" yaml:"delegated_to_hetzner"`
 	AllAuthoritative bool          `json:"all_authoritative" yaml:"all_authoritative"`
+	// DSStatus is DSPresent, DSAbsent or DSUnknown (empty when the domain
+	// is not registered). Hetzner DNS does not sign zones: a DS at the
+	// parent with Hetzner nameservers makes validating resolvers SERVFAIL.
+	DSStatus         string `json:"ds_status,omitempty" yaml:"ds_status,omitempty"`
+	DS               []DS   `json:"ds" yaml:"ds"`
+	DSTTL            uint32 `json:"ds_ttl,omitempty" yaml:"ds_ttl,omitempty"`
+	DSError          string `json:"ds_error,omitempty" yaml:"ds_error,omitempty"`
+	SignedDelegation bool   `json:"dnssec_signed_delegation" yaml:"dnssec_signed_delegation"`
 }
 
 // NSHosts returns the delegated NS host names.
@@ -79,7 +102,7 @@ func (c *Client) FindParent(ctx context.Context, domain string) (string, []strin
 // authoritatively (AA bit) with a SOA for the domain.
 func (c *Client) Delegation(ctx context.Context, domain string) (*Delegation, error) {
 	domain = dns.CanonicalName(domain)
-	d := &Delegation{Domain: strings.TrimSuffix(domain, ".")}
+	d := &Delegation{Domain: strings.TrimSuffix(domain, "."), DS: []DS{}}
 	parent, parentNS, err := c.FindParent(ctx, domain)
 	if err != nil {
 		return nil, err
@@ -138,6 +161,10 @@ func (c *Client) Delegation(ctx context.Context, domain string) (*Delegation, er
 	hosts = uniq(sortedHosts(hosts))
 	d.Registered = len(hosts) > 0
 
+	if d.Registered {
+		c.parentDS(ctx, d, domain)
+	}
+
 	d.Nameservers = make([]DelegatedNS, len(hosts))
 	parallel(len(hosts), c.concurrency(), func(i int) {
 		d.Nameservers[i] = c.checkNS(ctx, domain, hosts[i], glue[hosts[i]])
@@ -153,6 +180,39 @@ func (c *Client) Delegation(ctx context.Context, domain string) (*Delegation, er
 		}
 	}
 	return d, nil
+}
+
+// parentDS asks the parent server that answered the NS query (RD=0) for the
+// DS RRset of domain. A failure never fails the delegation check: it is
+// reported as DSUnknown with the error.
+func (c *Client) parentDS(ctx context.Context, d *Delegation, domain string) {
+	msg, err := c.Query(ctx, d.ParentAddress, domain, dns.TypeDS, false)
+	if err != nil {
+		d.DSStatus, d.DSError = DSUnknown, err.Error()
+		return
+	}
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		d.DSStatus, d.DSError = DSUnknown, fmt.Sprintf("%s answered %s to the DS query", d.ParentServer, dns.RcodeToString[msg.Rcode])
+		return
+	}
+	for _, rr := range msg.Answer {
+		if ds, ok := rr.(*dns.DS); ok && dns.CanonicalName(ds.Hdr.Name) == domain {
+			d.DS = append(d.DS, DS{KeyTag: ds.KeyTag, Algorithm: ds.Algorithm, DigestType: ds.DigestType, Digest: strings.ToLower(ds.Digest)})
+			if d.DSTTL == 0 || ds.Hdr.Ttl < d.DSTTL {
+				d.DSTTL = ds.Hdr.Ttl
+			}
+		}
+	}
+	switch {
+	case len(d.DS) > 0:
+		d.DSStatus, d.SignedDelegation = DSPresent, true
+	case msg.Authoritative:
+		d.DSStatus = DSAbsent
+	default:
+		// No DS and no AA bit: the server did not answer for the parent
+		// side (e.g. a referral), so absence is not proven.
+		d.DSStatus, d.DSError = DSUnknown, fmt.Sprintf("%s answered the DS query without the AA bit and without DS records", d.ParentServer)
+	}
 }
 
 func (c *Client) checkNS(ctx context.Context, domain, host string, glue []string) DelegatedNS {

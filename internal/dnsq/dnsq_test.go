@@ -177,6 +177,21 @@ func (delegationServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		m.Rcode = dns.RcodeRefused
 	case name == "unregistered.com." && !r.RecursionDesired:
 		m.Rcode = dns.RcodeNameError
+	case name == "example.com." && q.Qtype == dns.TypeDS && !r.RecursionDesired:
+		m.Authoritative = true // NODATA from the parent: no DS
+	case (name == "signed.com." || name == "noaa.com.") && q.Qtype == dns.TypeNS && !r.RecursionDesired:
+		m.Ns = []dns.RR{rr(name + " 172800 IN NS hydrogen.ns.hetzner.com."), rr(name + " 172800 IN NS helium.ns.hetzner.de.")}
+	case (name == "signed.com." || name == "noaa.com.") && q.Qtype == dns.TypeSOA:
+		m.Authoritative = true
+		m.Answer = []dns.RR{rr(name + " 3600 IN SOA hydrogen.ns.hetzner.com. dns.hetzner.com. 1 86400 10800 3600000 3600")}
+	case name == "signed.com." && q.Qtype == dns.TypeDS && !r.RecursionDesired:
+		m.Authoritative = true
+		m.Answer = []dns.RR{
+			rr("signed.com. 86400 IN DS 12345 13 2 E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"),
+			rr("signed.com. 3600 IN DS 23456 8 2 2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824"),
+		}
+	case name == "noaa.com." && q.Qtype == dns.TypeDS && !r.RecursionDesired:
+		// No DS and no AA bit: absence is not proven.
 	default:
 		m.Rcode = dns.RcodeRefused
 	}
@@ -207,6 +222,41 @@ func TestDelegationHetzner(t *testing.T) {
 	if d.Nameservers[0].SOASerial != 2026010100 {
 		t.Errorf("serial = %d", d.Nameservers[0].SOASerial)
 	}
+	if d.DSStatus != DSAbsent || len(d.DS) != 0 || d.SignedDelegation || d.DSError != "" {
+		t.Errorf("DS: status=%q ds=%v signed=%v err=%q", d.DSStatus, d.DS, d.SignedDelegation, d.DSError)
+	}
+}
+
+func TestDelegationDSPresent(t *testing.T) {
+	c := delegationClient(t)
+	d, err := c.Delegation(context.Background(), "signed.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Hetzner || !d.AllAuthoritative {
+		t.Fatalf("delegation = %+v", d)
+	}
+	if d.DSStatus != DSPresent || !d.SignedDelegation || len(d.DS) != 2 {
+		t.Fatalf("DS: status=%q signed=%v ds=%+v", d.DSStatus, d.SignedDelegation, d.DS)
+	}
+	want := DS{KeyTag: 12345, Algorithm: 13, DigestType: 2, Digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+	if d.DS[0] != want || d.DS[1].KeyTag != 23456 || d.DS[1].Algorithm != 8 {
+		t.Fatalf("DS = %+v", d.DS)
+	}
+	if d.DSTTL != 3600 { // the lowest TTL of the RRset
+		t.Errorf("DS TTL = %d", d.DSTTL)
+	}
+}
+
+func TestDelegationDSWithoutAAIsUnknown(t *testing.T) {
+	c := delegationClient(t)
+	d, err := c.Delegation(context.Background(), "noaa.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.DSStatus != DSUnknown || d.SignedDelegation || !strings.Contains(d.DSError, "without the AA bit") {
+		t.Fatalf("DS: status=%q signed=%v err=%q", d.DSStatus, d.SignedDelegation, d.DSError)
+	}
 }
 
 func TestDelegationLameNonHetzner(t *testing.T) {
@@ -227,6 +277,10 @@ func TestDelegationLameNonHetzner(t *testing.T) {
 	if d.Nameservers[1].Authoritative || d.Nameservers[1].Error == "" {
 		t.Fatalf("lame NS not detected: %+v", d.Nameservers[1])
 	}
+	// The parent refuses the DS query: reported as unknown, not an error.
+	if d.DSStatus != DSUnknown || !strings.Contains(d.DSError, "REFUSED") || d.SignedDelegation {
+		t.Fatalf("DS: status=%q err=%q", d.DSStatus, d.DSError)
+	}
 }
 
 func TestDelegationUnregistered(t *testing.T) {
@@ -235,7 +289,7 @@ func TestDelegationUnregistered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Registered || d.Hetzner || len(d.Nameservers) != 0 {
+	if d.Registered || d.Hetzner || len(d.Nameservers) != 0 || d.DSStatus != "" {
 		t.Fatalf("delegation = %+v", d)
 	}
 }

@@ -22,7 +22,7 @@ make vet        # go vet ./...
 - `internal/mockapi/` — in-memory fake of the API (tests only)
 - `internal/zonefile/` — BIND parsing (miekg/dns), sanitising, value normalisation, semantic comparison
 - `internal/plan/` — diff (create/update/delete/skip-delete) and apply executor
-- `internal/dnsq/` — direct DNS queries: verify, delegation, capture
+- `internal/dnsq/` — direct DNS queries: verify, delegation (NS + DS at the parent), capture
 - `internal/dnstest/` — in-process DNS servers (tests only)
 - `internal/config/` — config file and token sources (file, command, inline, env)
 - `internal/output/` — table/json/yaml and the agent envelope
@@ -55,6 +55,9 @@ make vet        # go vet ./...
 - `change_ttl` body requires the `ttl` key (number or null)
 - `import_zonefile` replaces all RRSets; file needs SOA and the assigned NS
 - 429 + `RateLimit-Reset` (UNIX time); retry idempotent GETs only
+- No DNSSEC: the API has no signing or DS/DNSKEY management. A DS left at the
+  parent with Hetzner nameservers is an outage on validating resolvers, so
+  `delegation` reads the parent's DS and `--expect-hetzner` fails on it
 
 ## Rules for this public repo
 

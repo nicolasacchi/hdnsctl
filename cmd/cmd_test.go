@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/miekg/dns"
+
 	"github.com/nicolasacchi/hdnsctl/internal/dnsq"
 	"github.com/nicolasacchi/hdnsctl/internal/dnstest"
 	"github.com/nicolasacchi/hdnsctl/internal/hcloud"
@@ -485,6 +487,9 @@ func TestZonesCreateFromFileSanitises(t *testing.T) {
 	if !strings.Contains(r.out, "hydrogen.ns.hetzner.com") {
 		t.Fatalf("assigned NS not shown:\n%s", r.out)
 	}
+	if !strings.Contains(r.out, "hdnsctl delegation example.com' and check 'DS at parent: none'") {
+		t.Fatalf("DS reminder not shown:\n%s", r.out)
+	}
 	if ns := s.RRSet("example.com", "@", "NS"); !strings.Contains(ns.Records[0].Value, "hetzner") {
 		t.Fatalf("zone NS = %+v", ns)
 	}
@@ -674,6 +679,9 @@ other.com. 3600 IN NS ns1.example.net.
 	if r.code != 0 || !strings.Contains(r.out, "Delegated to Hetzner: true") {
 		t.Fatalf("%d\n%s", r.code, r.all())
 	}
+	if !strings.Contains(r.out, "DS at parent:         none") || strings.Contains(r.err, "Warning:") {
+		t.Fatalf("no DS expected, no warning:\n%s", r.all())
+	}
 	r = run(t, runOpts{setup: setup, env: map[string]string{"HDNSCTL_AGENT_MODE": "1"}}, "delegation", "other.com", "--resolver", addr, "--expect-hetzner")
 	if r.code != 1 {
 		t.Fatalf("non-hetzner with --expect-hetzner: %d\n%s", r.code, r.all())
@@ -689,6 +697,132 @@ other.com. 3600 IN NS ns1.example.net.
 	r = run(t, runOpts{setup: setup}, "delegation", "--help")
 	if !strings.Contains(r.out, "28 days") {
 		t.Fatal("help must mention the 28-day rule")
+	}
+}
+
+// dsSetup serves a root-like zone where signed.com is delegated to Hetzner
+// with a DS left at the parent, and pending.com is delegated elsewhere with
+// a DS (a signed domain about to move to Hetzner).
+func dsSetup(t *testing.T) (string, func(*App)) {
+	zone := dnstest.LoadZone(t, ".", `
+com. 172800 IN NS a.gtld-servers.test.
+signed.com. 3600 IN SOA hydrogen.ns.hetzner.com. dns.hetzner.com. 1 86400 10800 3600000 3600
+signed.com. 3600 IN NS hydrogen.ns.hetzner.com.
+signed.com. 3600 IN NS oxygen.ns.hetzner.com.
+signed.com. 3600 IN NS helium.ns.hetzner.de.
+signed.com. 86400 IN DS 12345 13 2 E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855
+pending.com. 3600 IN SOA ns1.example.net. hostmaster.example.net. 1 7200 3600 1209600 300
+pending.com. 3600 IN NS ns1.example.net.
+pending.com. 86400 IN DS 54321 8 2 2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824
+`)
+	addr := dnstest.Serve(t, zone)
+	return addr, func(a *App) {
+		a.dnsHook = func(c *dnsq.Client) {
+			c.HostAddrs = func(ctx context.Context, host string) ([]string, error) { return []string{addr}, nil }
+		}
+	}
+}
+
+func TestDelegationDSBeforeSwitch(t *testing.T) {
+	addr, setup := dsSetup(t)
+	// Report: exit 0, DS shown on stdout, warning on stderr.
+	r := run(t, runOpts{setup: setup}, "delegation", "pending.com", "--resolver", addr)
+	if r.code != 0 {
+		t.Fatalf("%d\n%s", r.code, r.all())
+	}
+	for _, want := range []string{"DS at parent:", "key tag 54321 alg 8", "TTL 86400s = 24h0m0s", "54321 8 2 2cf24dba"} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, r.out)
+		}
+	}
+	for _, want := range []string{"Warning:", "Hetzner DNS does not sign zones", "SERVFAIL", "disable DNSSEC", "wait the DS TTL (86400s = 24h0m0s)"} {
+		if !strings.Contains(r.err, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, r.err)
+		}
+	}
+	// -o json: stdout stays parseable, the DS is in the data.
+	r = run(t, runOpts{setup: setup}, "delegation", "pending.com", "--resolver", addr, "-o", "json")
+	var data map[string]any
+	if err := json.Unmarshal([]byte(r.out), &data); err != nil || data["ds_status"] != "present" || data["dnssec_signed_delegation"] != true {
+		t.Fatalf("json: %v\n%s", err, r.all())
+	}
+	// --expect-hetzner, not delegated yet: the hint is "remove the DS first".
+	r = run(t, runOpts{setup: setup, env: map[string]string{"HDNSCTL_AGENT_MODE": "1"}}, "delegation", "pending.com", "--resolver", addr, "--expect-hetzner")
+	if r.code != 1 {
+		t.Fatalf("exit %d\n%s", r.code, r.all())
+	}
+	env := envelope(t, r.out)
+	if env["success"] != false || !strings.Contains(env["error"].(string), "not delegated to Hetzner") || !strings.Contains(env["hint"].(string), "disable DNSSEC") {
+		t.Fatalf("envelope = %v", env)
+	}
+	d := env["data"].(map[string]any)
+	ds := d["ds"].([]any)
+	if d["ds_status"] != "present" || len(ds) != 1 || ds[0].(map[string]any)["key_tag"] != float64(54321) || len(d["warnings"].([]any)) != 1 {
+		t.Fatalf("data = %v", d)
+	}
+}
+
+func TestDelegationDSAfterSwitchFails(t *testing.T) {
+	addr, setup := dsSetup(t)
+	agent := map[string]string{"HDNSCTL_AGENT_MODE": "1"}
+	// Without --expect-hetzner: a report (exit 0) with the warning in the hint.
+	r := run(t, runOpts{setup: setup, env: agent}, "delegation", "signed.com", "--resolver", addr)
+	if r.code != 0 {
+		t.Fatalf("exit %d\n%s", r.code, r.all())
+	}
+	env := envelope(t, r.out)
+	if env["success"] != true || !strings.Contains(env["hint"].(string), "SERVFAIL") {
+		t.Fatalf("envelope = %v", env)
+	}
+	// --expect-hetzner: delegated to Hetzner and authoritative, but the DS
+	// left at the parent is an outage.
+	r = run(t, runOpts{setup: setup, env: agent}, "delegation", "signed.com", "--resolver", addr, "--expect-hetzner")
+	if r.code != 1 {
+		t.Fatalf("exit %d\n%s", r.code, r.all())
+	}
+	env = envelope(t, r.out)
+	if env["success"] != false || !strings.Contains(env["error"].(string), "still publishes a DS") || !strings.Contains(env["error"].(string), "key tag 12345 alg 13") || !strings.Contains(env["hint"].(string), "disable DNSSEC") {
+		t.Fatalf("envelope = %v", env)
+	}
+	r = run(t, runOpts{setup: setup}, "delegation", "signed.com", "--resolver", addr, "--expect-hetzner")
+	if r.code != 1 || !strings.Contains(r.out, "Delegated to Hetzner: true") || !strings.Contains(r.err, "Error:") || !strings.Contains(r.err, "still publishes a DS") {
+		t.Fatalf("table: %d\n%s", r.code, r.all())
+	}
+}
+
+func TestDelegationDSUnknownIsAWarningOnly(t *testing.T) {
+	zone := dnstest.LoadZone(t, ".", `
+com. 172800 IN NS a.gtld-servers.test.
+example.com. 3600 IN SOA hydrogen.ns.hetzner.com. dns.hetzner.com. 1 86400 10800 3600000 3600
+example.com. 3600 IN NS hydrogen.ns.hetzner.com.
+example.com. 3600 IN NS helium.ns.hetzner.de.
+`)
+	// The parent refuses DS queries.
+	addr := dnstest.Serve(t, dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		if r.Question[0].Qtype == dns.TypeDS {
+			m := new(dns.Msg)
+			m.SetRcode(r, dns.RcodeRefused)
+			w.WriteMsg(m)
+			return
+		}
+		zone.ServeDNS(w, r)
+	}))
+	setup := func(a *App) {
+		a.dnsHook = func(c *dnsq.Client) {
+			c.HostAddrs = func(ctx context.Context, host string) ([]string, error) { return []string{addr}, nil }
+		}
+	}
+	r := run(t, runOpts{setup: setup}, "delegation", "example.com", "--resolver", addr, "--expect-hetzner")
+	if r.code != 0 {
+		t.Fatalf("unknown DS must not fail: %d\n%s", r.code, r.all())
+	}
+	if !strings.Contains(r.out, "DS at parent:         unknown") || !strings.Contains(r.out, "REFUSED") || !strings.Contains(r.err, "could not read the DS") {
+		t.Fatalf("%s", r.all())
+	}
+	r = run(t, runOpts{setup: setup, env: map[string]string{"HDNSCTL_AGENT_MODE": "1"}}, "delegation", "example.com", "--resolver", addr)
+	env := envelope(t, r.out)
+	if env["success"] != true || env["data"].(map[string]any)["ds_status"] != "unknown" || !strings.Contains(env["hint"].(string), "could not read the DS") {
+		t.Fatalf("envelope = %v", env)
 	}
 }
 

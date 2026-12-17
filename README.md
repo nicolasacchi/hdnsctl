@@ -8,9 +8,11 @@ moving zones to Hetzner safely:
   (quoting, TXT splitting, case and trailing dots never cause false changes);
 - **verify** that a DNS server (Hetzner's, the delegated ones, or any other)
   serves exactly the intended records, before and after the nameserver switch;
-- **delegation**: ask the parent zone where a domain is delegated and whether
-  every nameserver answers authoritatively (`--expect-hetzner` fails on a lame
-  delegation too);
+- **delegation**: ask the parent zone where a domain is delegated, whether
+  every nameserver answers authoritatively, and whether the parent still
+  publishes a **DS** (Hetzner DNS does not sign zones: a DS left at the
+  registry breaks the domain on validating resolvers); `--expect-hetzner`
+  fails on a lame delegation or a DS too;
 - **capture**: best-effort snapshot of zones at providers with no API and no AXFR;
 - full **zones** and **records** management.
 
@@ -113,10 +115,15 @@ hdnsctl plan example.com -f example.com.zone          # should say "No changes"
 # 3. Pre-switch check: Hetzner must already serve exactly the file
 hdnsctl verify example.com -f example.com.zone --hetzner
 
-# 4. Set the nameservers at the registrar
+# 4. DNSSEC: the parent must publish no DS ("DS at parent: none").
+#    Hetzner DNS does not sign zones; with a DS, disable DNSSEC at the
+#    registrar first and wait the DS TTL (often 24h) before switching.
+hdnsctl delegation example.com
+
+# 5. Set the nameservers at the registrar
 hdnsctl zones nameservers example.com
 
-# 5. Post-switch checks (the parent zone can take hours to update)
+# 6. Post-switch checks (the parent zone can take hours to update)
 hdnsctl delegation example.com --expect-hetzner
 hdnsctl verify example.com -f example.com.zone --authoritative
 ```
@@ -245,9 +252,20 @@ hdnsctl delegation example.com [--expect-hetzner] [--resolver 192.0.2.1]
 Finds the parent zone's servers with a recursive resolver, asks one of them
 non-recursively for the delegation, and checks each delegated nameserver for an
 authoritative SOA. `--expect-hetzner` exits 1 unless every delegated
-nameserver is a Hetzner one (`*.ns.hetzner.com`, `*.ns.hetzner.de`) and all of
+nameserver is a Hetzner one (`*.ns.hetzner.com`, `*.ns.hetzner.de`), all of
 them answer authoritatively (a lame delegation, e.g. a zone that does not exist
-at Hetzner, is an outage).
+at Hetzner, is an outage) and the parent publishes no DS.
+
+The same parent server is asked for the domain's **DS** records (`DS at
+parent:` in the table; `ds`, `ds_status`, `ds_ttl` and
+`dnssec_signed_delegation` in JSON/YAML). Hetzner DNS does not sign zones, so
+a DS at the parent plus Hetzner nameservers makes every validating resolver
+(Google, Cloudflare, Quad9, many ISPs) answer SERVFAIL for the whole domain,
+web and mail included. **Run `hdnsctl delegation <domain>` before switching
+the nameservers**: with a DS, disable DNSSEC at the registrar first, wait
+until the command shows `DS at parent: none`, then wait the DS TTL it
+printed, and only then switch. A DS that cannot be read is reported as
+`unknown` with a warning (exit 0): check it by hand.
 
 ### capture
 

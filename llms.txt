@@ -61,7 +61,8 @@ Names: relative, "@" = apex; FQDNs accepted.
 - RRSets over 50 values are changed in batches of 50 (API maxItems).
 - TTL default: $TTL, else previous record TTL, else --default-ttl (3600).
 - zones create --from-file / import drop the file's SOA and apex NS (printed); import injects Hetzner SOA + assigned NS.
-- verify: records below an in-zone delegation are "below-zone-cut" (not a failure). delegation --expect-hetzner fails on lame Hetzner NS too.
+- verify: records below an in-zone delegation are "below-zone-cut" (not a failure). delegation --expect-hetzner fails on lame Hetzner NS and on a DS at the parent too.
+- DNSSEC: Hetzner DNS does not sign zones. Before any nameserver switch run "hdnsctl delegation D": ds_status must be "absent". With a DS at the parent, Hetzner NS make validating resolvers SERVFAIL the whole domain: disable DNSSEC at the registrar, wait ds_status "absent" plus the DS TTL, then switch.
 - capture cannot enumerate zones: check its output against the provider panel.
 - Hetzner deletes zones not delegated to Hetzner for more than 28 days.
 

@@ -239,7 +239,8 @@ func (v verifyView) Table(w io.Writer) error {
 // delegationView renders a delegation report.
 type delegationView struct {
 	*dnsq.Delegation
-	ExpectHetzner bool `json:"expect_hetzner,omitempty"`
+	ExpectHetzner bool     `json:"expect_hetzner,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 func (v delegationView) Table(w io.Writer) error {
@@ -268,5 +269,16 @@ func (v delegationView) Table(w io.Writer) error {
 	t.Flush()
 	fmt.Fprintf(w, "Delegated to Hetzner: %v\n", d.Hetzner)
 	fmt.Fprintf(w, "All NS authoritative: %v\n", d.AllAuthoritative)
+	switch d.DSStatus {
+	case dnsq.DSPresent:
+		fmt.Fprintf(w, "DS at parent:         %s (DNSSEC-signed delegation)\n", dsSummary(d))
+		for _, ds := range d.DS {
+			fmt.Fprintf(w, "  %d %d %d %s\n", ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest)
+		}
+	case dnsq.DSAbsent:
+		fmt.Fprintln(w, "DS at parent:         none (delegation not DNSSEC-signed)")
+	case dnsq.DSUnknown:
+		fmt.Fprintf(w, "DS at parent:         unknown (%s)\n", d.DSError)
+	}
 	return nil
 }
