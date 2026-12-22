@@ -1,6 +1,6 @@
 module github.com/nicolasacchi/hdnsctl
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/fatih/color v1.18.0
@@ -15,6 +15,6 @@ require (
 	github.com/mattn/go-colorable v0.1.13 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
