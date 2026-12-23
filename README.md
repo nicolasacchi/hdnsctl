@@ -24,8 +24,6 @@ never send a mutating request, and agent mode never implies `--yes`.
 
 ```bash
 go install github.com/nicolasacchi/hdnsctl@latest
-# or (Homebrew cask)
-brew install --cask nicolasacchi/tap/hdnsctl
 # or build from source
 git clone https://github.com/nicolasacchi/hdnsctl && cd hdnsctl && make build
 ```
