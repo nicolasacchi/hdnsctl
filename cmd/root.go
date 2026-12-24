@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/nicolasacchi/clicore/cobrahelp"
 	"github.com/nicolasacchi/hdnsctl/internal/agent"
 	"github.com/nicolasacchi/hdnsctl/internal/config"
 	"github.com/nicolasacchi/hdnsctl/internal/confirm"
@@ -406,11 +407,11 @@ func Run(root *cobra.Command, app *App, args []string) (code int) {
 		}
 	}()
 	root.SetArgs(args)
-	var err error
-	cmd, err = root.ExecuteC()
+	err := cobrahelp.Execute(root)
 	if err == nil {
 		return 0
 	}
+	cmd, _, _ = root.Find(args) // the command that failed, for its path
 	var ee *exitError
 	if errors.As(err, &ee) && ee.reported {
 		return ee.code

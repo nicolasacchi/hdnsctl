@@ -114,7 +114,7 @@ hdnsctl capture <domain> --server <ns> [--names a,b] [--names-file f] [--only-na
 
 ## Exit codes
 
-`0` ok; `1` error, mismatch (verify), not delegated, lame or DS at the parent (`--expect-hetzner`),
+`0` ok; `1` error, unknown command, mismatch (verify), not delegated, lame or DS at the parent (`--expect-hetzner`),
 plan blockers, or refused (missing `--yes`); `2` `plan --detailed-exitcode` with changes; `3`
 internal error.
 
