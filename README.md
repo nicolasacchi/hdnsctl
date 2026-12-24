@@ -305,7 +305,7 @@ by `--agent` or when one of these is set to `1`/`true`: `CLAUDECODE`,
 {"success": false, "data": {}, "error": "verify example.com: 2 of 21 checks failed", "hint": "...", "command": "hdnsctl verify"}
 ```
 
-Exit codes: `0` success, `1` error / mismatch / refused, `2` `plan
+Exit codes: `0` success, `1` error / unknown command / mismatch / refused, `2` `plan
 --detailed-exitcode` with changes, `3` internal error.
 
 ## Global flags

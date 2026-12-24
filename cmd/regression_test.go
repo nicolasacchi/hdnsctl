@@ -513,3 +513,26 @@ func TestMockRejectsMoreThan50Records(t *testing.T) {
 		t.Fatalf("add_records with 51 records: %v", err)
 	}
 }
+
+// Cobra prints the help of a group and exits 0 for an unknown subcommand, so a
+// typo in a script passed for success.
+func TestUnknownSubcommandFails(t *testing.T) {
+	for _, args := range [][]string{{"zones", "lisst"}, {"records", "sett", "example.com"}, {"auth", "nosuch"}, {"nosuch"}} {
+		r := run(t, runOpts{}, args...)
+		if r.code != 1 || r.out != "" || !strings.Contains(r.err, "unknown command") {
+			t.Errorf("%v: exit %d, want 1 and an error on stderr only\n%s", args, r.code, r.all())
+		}
+	}
+
+	r := run(t, runOpts{env: map[string]string{"HDNSCTL_AGENT_MODE": "1"}}, "zones", "lisst")
+	env := envelope(t, r.out)
+	if r.code != 1 || env["success"] != false || env["command"] != "hdnsctl zones" || !strings.Contains(env["error"].(string), "lisst") {
+		t.Errorf("agent mode: exit %d\n%s", r.code, r.all())
+	}
+
+	for _, args := range [][]string{{"zones"}, {"zones", "--help"}, {"help", "zones"}} {
+		if r := run(t, runOpts{}, args...); r.code != 0 || !strings.Contains(r.out, "Usage:") {
+			t.Errorf("%v: exit %d, want 0 and the help\n%s", args, r.code, r.all())
+		}
+	}
+}
